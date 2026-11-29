@@ -17,6 +17,7 @@ import {
   roundTo,
   type PinholeIntrinsics,
 } from './geodesy';
+import type { SurfacePoint } from './surfacePointCloud';
 import type { SurveySplatAnchor } from './types';
 
 export type OrbitRingRole =
@@ -59,6 +60,7 @@ export interface OrbitPoseForTrainer {
 
 export interface NerfstudioTransformsFrame {
   file_path: string;
+  mask_path?: string;
   transform_matrix: [
     [number, number, number, number],
     [number, number, number, number],
@@ -82,12 +84,16 @@ export interface NerfstudioTransformsDocument {
   camera_angle_x: number;
   camera_angle_y: number;
   applied_scale: number;
+  ply_file_path?: string;
   nodrone_meta: {
     site: string;
     world_frame: 'ENU_meters_Z_up';
     camera_convention: 'OpenGL_c2w';
     anchor_wgs84: SurveySplatAnchor;
+    point_cloud_source: 'cesium-surface-pick' | 'none';
+    point_cloud_count: number;
     recommended_ns_train_flags: string;
+    rescale_note: string;
   };
   frames: NerfstudioTransformsFrame[];
 }
@@ -331,6 +337,10 @@ export function buildNerfstudioTransformsJson(
   options: {
     siteName: string;
     anchor: SurveySplatAnchor;
+    plyFilePath?: string;
+    maskPath?: string;
+    pointCloudSource?: 'cesium-surface-pick' | 'none';
+    pointCloudCount?: number;
   }
 ): NerfstudioTransformsDocument {
   const firstK = poses[0]?.K ?? {
@@ -346,8 +356,11 @@ export function buildNerfstudioTransformsJson(
 
   const cameraAngleX = roundTo(2 * Math.atan(firstK.width / (2 * firstK.fx)), 8);
   const cameraAngleY = roundTo(2 * Math.atan(firstK.height / (2 * firstK.fy)), 8);
+  const pointCloudCount = Math.max(0, Math.round(options.pointCloudCount ?? 0));
+  const pointCloudSource =
+    options.pointCloudSource ?? (options.plyFilePath && pointCloudCount > 0 ? 'cesium-surface-pick' : 'none');
 
-  return {
+  const doc: NerfstudioTransformsDocument = {
     camera_model: 'OPENCV',
     w: firstK.width,
     h: firstK.height,
@@ -362,19 +375,26 @@ export function buildNerfstudioTransformsJson(
     camera_angle_x: cameraAngleX,
     camera_angle_y: cameraAngleY,
     applied_scale: 1.0,
+    ...(options.plyFilePath ? { ply_file_path: options.plyFilePath } : {}),
     nodrone_meta: {
       site: options.siteName,
       world_frame: 'ENU_meters_Z_up',
       camera_convention: 'OpenGL_c2w',
       anchor_wgs84: { ...options.anchor },
+      point_cloud_source: pointCloudSource,
+      point_cloud_count: pointCloudCount,
       recommended_ns_train_flags:
-        'ns-train splatfacto nerfstudio-data --data . --orientation-method none --center-method none --auto-scale-poses False',
+        'ns-train splatfacto nerfstudio-data --data . --orientation-method none --center-method none --auto-scale-poses True --load-3D-points True',
+      rescale_note:
+        'Nerfstudio auto-scales ENU meter poses and points3d.ply into [-1, 1] during training (recorded in dataparser_transforms.json); divide exported splat positions and scales by that scale factor to recover exact ENU meters.',
     },
     frames: poses.map((p) => ({
       file_path: p.fileName,
+      ...(options.maskPath ? { mask_path: options.maskPath } : {}),
       transform_matrix: flat16ToNested4x4(p.c2w_enu_zup_opengl_rowmajor),
     })),
   };
+  return doc;
 }
 
 /**
@@ -424,20 +444,15 @@ export function openCvC2WToColmapW2C(c2w: number[]): {
 
 /**
  * Generates COLMAP `sparse/0/{cameras.txt, images.txt, points3D.txt}` text files
- * for Postshot, LichtFeld Studio, and vanilla 3DGS trainers without running SfM.
+ * for Postshot, Brush, LichtFeld Studio, and vanilla 3DGS trainers.
  *
- * `points3D.txt` seeds a deterministic metric point grid across the Geo-Box footprint
- * and 3D volume (`x in [-W/2, W/2], y in [-D/2, D/2], z in [0, H]`) so trainers
- * initialize cleanly inside the capture target.
+ * `points3D.txt` contains ONLY real measured 3D surface points sampled from the
+ * rendered Cesium scene (never a synthetic placeholder cube grid). If `surfacePoints`
+ * is empty, a valid empty header (`# Number of points: 0`) is written explicitly.
  */
 export function buildColmapSparseTextFiles(
   poses: OrbitPoseForTrainer[],
-  boxDimensionsMeters: {
-    widthMeters: number;
-    depthMeters: number;
-    heightMeters: number;
-  },
-  seedPointTarget = 1500
+  surfacePoints: readonly SurfacePoint[] = []
 ): ColmapSparseTextFiles {
   const firstK = poses[0]?.K ?? {
     fx: 1000,
@@ -476,58 +491,27 @@ export function buildColmapSparseTextFiles(
 
   const imagesTxt = imageLines.join('\n') + '\n';
 
-  // Deterministic stratified seed points inside the Geo-Box local ENU volume
-  const w = Math.max(1, boxDimensionsMeters.widthMeters);
-  const d = Math.max(1, boxDimensionsMeters.depthMeters);
-  const h = Math.max(1, boxDimensionsMeters.heightMeters);
-
-  // Split ~45% on the ground plane (z=0), ~55% distributed across the 3D volume
-  const groundTarget = Math.max(16, Math.round(seedPointTarget * 0.45));
-  const groundSide = Math.max(4, Math.round(Math.sqrt(groundTarget)));
-  const volTarget = Math.max(27, seedPointTarget - groundSide * groundSide);
-  const volSide = Math.max(3, Math.round(Math.cbrt(volTarget)));
-
   const pointLines: string[] = [
     '# 3D point list with one line of data per point:',
     '#   POINT3D_ID, X, Y, Z, R, G, B, ERROR, TRACK[] as (IMAGE_ID, POINT2D_IDX)',
+    `# Number of points: ${surfacePoints.length}`,
   ];
 
-  let ptId = 1;
-  // Ground plane seed points
-  for (let ix = 0; ix < groundSide; ix++) {
-    const u = groundSide === 1 ? 0.5 : ix / (groundSide - 1);
-    const x = roundTo((u - 0.5) * w, 4);
-    for (let iy = 0; iy < groundSide; iy++) {
-      const v = groundSide === 1 ? 0.5 : iy / (groundSide - 1);
-      const y = roundTo((v - 0.5) * d, 4);
-      pointLines.push(`${ptId} ${x} ${y} 0 156 156 156 0`);
-      ptId += 1;
-    }
+  for (let i = 0; i < surfacePoints.length; i++) {
+    const pt = surfacePoints[i];
+    const x = roundTo(pt.x, 4);
+    const y = roundTo(pt.y, 4);
+    const z = roundTo(pt.z, 4);
+    const r = Math.max(0, Math.min(255, Math.round(pt.r)));
+    const g = Math.max(0, Math.min(255, Math.round(pt.g)));
+    const b = Math.max(0, Math.min(255, Math.round(pt.b)));
+    pointLines.push(`${i + 1} ${x} ${y} ${z} ${r} ${g} ${b} 0`);
   }
-
-  // 3D interior/shell seed points
-  for (let iz = 1; iz <= volSide; iz++) {
-    const t = iz / volSide;
-    const z = roundTo(t * h, 4);
-    for (let ix = 0; ix < volSide; ix++) {
-      const u = volSide === 1 ? 0.5 : ix / (volSide - 1);
-      const x = roundTo((u - 0.5) * w, 4);
-      for (let iy = 0; iy < volSide; iy++) {
-        const v = volSide === 1 ? 0.5 : iy / (volSide - 1);
-        const y = roundTo((v - 0.5) * d, 4);
-        pointLines.push(`${ptId} ${x} ${y} ${z} 172 172 172 0`);
-        ptId += 1;
-      }
-    }
-  }
-
-  const pointCount = ptId - 1;
-  pointLines.splice(2, 0, `# Number of points: ${pointCount}`);
 
   return {
     camerasTxt,
     imagesTxt,
     points3DTxt: pointLines.join('\n') + '\n',
-    pointCount,
+    pointCount: surfacePoints.length,
   };
 }

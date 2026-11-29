@@ -104,21 +104,33 @@ describe('Trainer pose consistency: transforms.json (OpenGL) vs COLMAP sparse/0 
       },
     ];
 
+    const sampleSurfacePoints = [
+      { x: 0, y: 0, z: 12, r: 210, g: 185, b: 140 },
+      { x: 8.5, y: -4.2, z: 18.0, r: 64, g: 128, b: 92 },
+      { x: -11.0, y: 7.5, z: 2.0, r: 190, g: 75, b: 60 },
+    ];
     const transforms = buildNerfstudioTransformsJson(poses, {
       siteName: 'Test Site',
       anchor: { lat: 38.627, lon: -90.199, baseHeightMeters: 140 },
+      plyFilePath: 'points3d.ply',
+      maskPath: 'masks/attribution_mask.png',
+      pointCloudSource: 'cesium-surface-pick',
+      pointCloudCount: sampleSurfacePoints.length,
     });
-    const colmap = buildColmapSparseTextFiles(poses, {
-      widthMeters: 40,
-      depthMeters: 30,
-      heightMeters: 24,
-    });
+    const colmap = buildColmapSparseTextFiles(poses, sampleSurfacePoints);
 
     expect(transforms.camera_model).toBe('OPENCV');
+    expect(transforms.ply_file_path).toBe('points3d.ply');
+    expect(transforms.nodrone_meta.point_cloud_source).toBe('cesium-surface-pick');
+    expect(transforms.nodrone_meta.point_cloud_count).toBe(3);
+    expect(transforms.nodrone_meta.recommended_ns_train_flags).toContain('--auto-scale-poses True');
     expect(transforms.frames).toHaveLength(1);
+    expect(transforms.frames[0].mask_path).toBe('masks/attribution_mask.png');
     expect(colmap.camerasTxt).toContain(`1 PINHOLE ${K.width} ${K.height}`);
     expect(colmap.imagesTxt).toContain('frames/view_001.png');
-    expect(colmap.pointCount).toBeGreaterThan(500);
+    expect(colmap.pointCount).toBe(3);
+    expect(colmap.points3DTxt).toContain('1 0 0 12 210 185 140 0');
+    expect(colmap.points3DTxt).toContain('2 8.5 -4.2 18 64 128 92 0');
 
     const w2c = openCvC2WToColmapW2C(c2wOpenCv);
     const testPoints: Array<[number, number, number]> = [

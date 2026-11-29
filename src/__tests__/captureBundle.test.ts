@@ -135,11 +135,9 @@ describe('Capture Bundle held-out views', () => {
       siteName: 'Wanek Center',
       anchor,
     });
-    const colmap = buildColmapSparseTextFiles(trainingPoses, {
-      widthMeters: 120,
-      depthMeters: 90,
-      heightMeters: 30,
-    });
+    const colmap = buildColmapSparseTextFiles(trainingPoses, [
+      { x: 1.5, y: -2.0, z: 12.0, r: 220, g: 205, b: 185 },
+    ]);
     const heldOutTransforms = buildNerfstudioTransformsJson(heldOutPoses, {
       siteName: 'Wanek Center',
       anchor,
@@ -201,11 +199,9 @@ describe('Capture Bundle intrinsics match effective Render Path resolution', () 
       expect(transforms.fl_x).toBeCloseTo(expectedK.fx, 5);
       expect(transforms.fl_y).toBeCloseTo(expectedK.fy, 5);
 
-      const colmap = buildColmapSparseTextFiles(poses, {
-        widthMeters: 100,
-        depthMeters: 80,
-        heightMeters: 25,
-      });
+      const colmap = buildColmapSparseTextFiles(poses, [
+        { x: 0, y: 0, z: 10, r: 180, g: 190, b: 200 },
+      ]);
       const camLine = colmap.camerasTxt
         .split('\n')
         .find((line) => line.startsWith('1 PINHOLE '));

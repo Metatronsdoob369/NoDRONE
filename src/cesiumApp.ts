@@ -91,6 +91,14 @@ import {
   type OrbitRingRole,
 } from './orbitRig';
 import {
+  buildEnuOpenCvC2WFromBasis,
+  buildSampleGridCoordinates,
+  computePoseVerificationStats,
+  computeSampleGridDimensions,
+  encodeBinaryPlyPointCloud,
+  SurfacePointAccumulator,
+} from './surfacePointCloud';
+import {
   applyCaptureGoogleTilesetCache,
   applyTrainingModeSceneSettings,
   buildCaptureRenderSettingsJson,
@@ -1950,7 +1958,7 @@ let cameraPathRemove: (() => void) | null = null;
     targetH: number,
     container: HTMLElement,
     logoSafetyCache: Map<string, boolean>
-  ): void {
+  ): { x: number; y: number; width: number; height: number } {
     const creditRoot =
       (viewer?.cesiumWidget?.creditContainer as HTMLElement | undefined) ||
       (container.querySelector('.cesium-widget-credits') as HTMLElement | null);
@@ -2081,6 +2089,7 @@ let cameraPathRemove: (() => void) | null = null;
     }
 
     ctx.restore();
+    return { x: boxX, y: boxY, width: boxW, height: boxH };
   }
 
   function getAllHelperEntities(): any[] {
@@ -3668,7 +3677,11 @@ let cameraPathRemove: (() => void) | null = null;
         roundTo(north, 6),
         roundTo(upFromBase, 6),
       ];
-      const c2wOpenCv = buildLookAtC2W(camEnu, targetEnu, 'opencv').map((v) => roundTo(v, 6));
+      // Match Cesium heading = (az + 180) % 360 camera "up" direction for near-nadir views
+      const nadirUpHint: [number, number, number] = [-Math.sin(azRad), -Math.cos(azRad), 0];
+      const c2wOpenCv = buildLookAtC2W(camEnu, targetEnu, 'opencv', nadirUpHint).map((v) =>
+        roundTo(v, 6)
+      );
       const c2wOpenGl = openCvToOpenGlC2W(c2wOpenCv).map((v) => roundTo(v, 6));
       const qRaw = rotationMatrixToQuaternion(extractRotation3x3(c2wOpenCv));
       const quaternionOpenCv: UnitQuaternion = {
@@ -3893,11 +3906,11 @@ let cameraPathRemove: (() => void) | null = null;
         source:
           'NoDRONE Geo-Coordinate Draw Box orbital rig computed in WGS84 ellipsoidal ECEF->ENU frame',
       },
-      verification: {
-        max_forward_error_deg_vs_camera_target: 0.0,
-        max_roll_deg: 0.0,
-        max_position_diff_m_es_vs_latlon: 0.0,
-      },
+      verification: computePoseVerificationStats(
+        poses,
+        [0, 0, roundTo(m.heightMeters * 0.5, 4)],
+        origin
+      ),
       anchors_enu: anchorsEnu,
       frames: poses.map((p, i) => ({
         frame: i,
@@ -4232,6 +4245,7 @@ let cameraPathRemove: (() => void) | null = null;
       perFrameSplatCount: number[];
       helperEntitiesVisibleAtCapture: number[];
       frameFileNames: string[];
+      capturedPoses: GeoBoxRigPose[];
       anyOverlaySplats: boolean;
     }
 
@@ -4246,8 +4260,111 @@ let cameraPathRemove: (() => void) | null = null;
       perFrameSplatCount: [],
       helperEntitiesVisibleAtCapture: [],
       frameFileNames: [],
+      capturedPoses: [],
       anyOverlaySplats: false,
     });
+
+    // Box-base ENU frame inverse for live Cesium camera read-back & real 3D surface point sampling
+    const originLat = round7(m.centerLat);
+    const originLon = round7(m.centerLon);
+    const originAlt = m.baseEllipsoidalMeters;
+    const originCartesian = Cesium.Cartesian3.fromDegrees(originLon, originLat, originAlt);
+    const enuToFixedOrigin = Cesium.Transforms.eastNorthUpToFixedFrame(originCartesian);
+    const fixedToEnuOrigin = Cesium.Matrix4.inverseTransformation(
+      enuToFixedOrigin,
+      new Cesium.Matrix4()
+    );
+
+    const boxRadiusMeters = Math.sqrt(
+      Math.pow(m.widthMeters * 0.5, 2) +
+        Math.pow(m.depthMeters * 0.5, 2) +
+        Math.pow(m.heightMeters * 0.5, 2)
+    );
+    const maxCamDistMeters = poses.reduce(
+      (mx, p) => Math.max(mx, Math.hypot(p.enuPositionMeters[0], p.enuPositionMeters[1], p.enuPositionMeters[2])),
+      Math.max(100, boxRadiusMeters * 2.5)
+    );
+    const pointAccumulator = new SurfacePointAccumulator({
+      innerRadiusMeters: Math.max(40, boxRadiusMeters * 2.2),
+      maxRadiusMeters: Math.max(1500, maxCamDistMeters * 4.5),
+      innerVoxelMeters: Math.max(0.25, Math.min(0.6, boxRadiusMeters / 120)),
+      outerVoxelMeters: Math.max(1.2, Math.min(3.0, boxRadiusMeters / 30)),
+    });
+    const sampleGridDims = computeSampleGridDimensions(poses.length, targetW, targetH, 36000);
+    let attributionUnionRect: { minX: number; minY: number; maxX: number; maxY: number } | null =
+      null;
+
+    const readBackLiveCesiumPose = (basePose: GeoBoxRigPose): GeoBoxRigPose => {
+      const cam = viewer.camera;
+      if (!cam?.positionWC || !cam?.rightWC || !cam?.upWC || !cam?.directionWC) {
+        return basePose;
+      }
+      const posEnuVec = Cesium.Matrix4.multiplyByPoint(
+        fixedToEnuOrigin,
+        cam.positionWC,
+        new Cesium.Cartesian3()
+      );
+      const rightEnuVec = Cesium.Matrix4.multiplyByPointAsVector(
+        fixedToEnuOrigin,
+        cam.rightWC,
+        new Cesium.Cartesian3()
+      );
+      const upEnuVec = Cesium.Matrix4.multiplyByPointAsVector(
+        fixedToEnuOrigin,
+        cam.upWC,
+        new Cesium.Cartesian3()
+      );
+      const dirEnuVec = Cesium.Matrix4.multiplyByPointAsVector(
+        fixedToEnuOrigin,
+        cam.directionWC,
+        new Cesium.Cartesian3()
+      );
+
+      const posEnu: [number, number, number] = [posEnuVec.x, posEnuVec.y, posEnuVec.z];
+      const c2wOpenCv = buildEnuOpenCvC2WFromBasis(
+        posEnu,
+        [rightEnuVec.x, rightEnuVec.y, rightEnuVec.z],
+        [upEnuVec.x, upEnuVec.y, upEnuVec.z],
+        [dirEnuVec.x, dirEnuVec.y, dirEnuVec.z]
+      ).map((v) => roundTo(v, 6));
+      const c2wOpenGl = openCvToOpenGlC2W(c2wOpenCv).map((v) => roundTo(v, 6));
+      const qRaw = rotationMatrixToQuaternion(extractRotation3x3(c2wOpenCv));
+      const quaternionOpenCv: UnitQuaternion = {
+        qw: roundTo(qRaw.qw, 9),
+        qx: roundTo(qRaw.qx, 9),
+        qy: roundTo(qRaw.qy, 9),
+        qz: roundTo(qRaw.qz, 9),
+      };
+
+      const liveFovyRad =
+        cam.frustum && typeof cam.frustum.fovy === 'number' && Number.isFinite(cam.frustum.fovy) && cam.frustum.fovy > 0
+          ? cam.frustum.fovy
+          : null;
+      const liveFovyDeg =
+        liveFovyRad !== null ? Number(Cesium.Math.toDegrees(liveFovyRad).toFixed(4)) : basePose.fovyDeg;
+      const liveK = computePinholeK(targetW, targetH, liveFovyDeg);
+      const carto = Cesium.Cartographic.fromCartesian(cam.positionWC);
+
+      return {
+        ...basePose,
+        lat: carto ? Number(Cesium.Math.toDegrees(carto.latitude).toFixed(7)) : basePose.lat,
+        lon: carto ? Number(Cesium.Math.toDegrees(carto.longitude).toFixed(7)) : basePose.lon,
+        height: carto ? Number(carto.height.toFixed(3)) : basePose.height,
+        heading: Number(Cesium.Math.toDegrees(cam.heading).toFixed(4)),
+        pitch: Number(Cesium.Math.toDegrees(cam.pitch).toFixed(4)),
+        roll: Number(Cesium.Math.toDegrees(cam.roll).toFixed(4)),
+        fovyDeg: liveFovyDeg,
+        enuPositionMeters: [roundTo(posEnu[0], 3), roundTo(posEnu[1], 3), roundTo(posEnu[2], 3)],
+        c2w_enu_zup_rowmajor: c2wOpenCv,
+        c2w_enu_zup_opengl_rowmajor: c2wOpenGl,
+        K: liveK,
+        quaternionOpenCv,
+        threeJsLocalMeters: {
+          position: [roundTo(posEnu[0], 3), roundTo(posEnu[2], 3), roundTo(-posEnu[1], 3)],
+          lookAt: basePose.threeJsLocalMeters.lookAt,
+        },
+      };
+    };
 
     const updateProgress = (step: number, label: string) => {
       if (renderProgressText) {
@@ -4354,9 +4471,15 @@ let cameraPathRemove: (() => void) | null = null;
       const capturePosePass = async (
         passPoses: GeoBoxRigPose[],
         label: string,
-        progressOffset: number
+        progressOffset: number,
+        collectSurfacePoints: boolean
       ): Promise<BundleCapturePassStats> => {
         const stats = createPassStats();
+        const winScratch = new Cesium.Cartesian2();
+        const pickedScratch = new Cesium.Cartesian3();
+        const enuScratch = new Cesium.Cartesian3();
+        const excludeBottomPx = Math.max(56, Math.round(targetH * 0.055));
+
         for (let i = 0; i < passPoses.length; i++) {
           if (geoBoxCaptureCancelled) break;
           const p = passPoses[i];
@@ -4410,6 +4533,10 @@ let cameraPathRemove: (() => void) | null = null;
           viewer.scene.render();
           stats.perViewTileStats.push(readCaptureTilesetStats(viewer, extraTilesets));
 
+          // Read back the exact live Cesium WebGL camera pose so exported matrices match rendered pixels to machine precision
+          const exactPose = readBackLiveCesiumPose(p);
+          stats.capturedPoses.push(exactPose);
+
           // Do NOT composite splat overlay into Capture Bundle frames while Training mode is ON
           const overlayCanvas = trainingMode
             ? null
@@ -4431,7 +4558,71 @@ let cameraPathRemove: (() => void) | null = null;
                 // Ignore transient overlay draw errors
               }
             }
-            compositeCreditsOntoFrame(outputCtx, targetW, targetH, container, logoSafetyCache);
+
+            // Sample real 3D surface positions + clean pixel RGB directly from rendered Google 3D Tiles BEFORE attribution bar
+            if (collectSurfacePoints && viewer.scene.pickPositionSupported) {
+              try {
+                const framePixels = outputCtx.getImageData(0, 0, targetW, targetH).data;
+                const sampleCoords = buildSampleGridCoordinates(
+                  targetW,
+                  targetH,
+                  sampleGridDims.cols,
+                  sampleGridDims.rows,
+                  excludeBottomPx,
+                  i
+                );
+                const sampleStartMs = performance.now();
+                const perViewBudgetMs = 450;
+                for (let k = 0; k < sampleCoords.length; k++) {
+                  if (k > 0 && (k & 31) === 0 && performance.now() - sampleStartMs > perViewBudgetMs) {
+                    break;
+                  }
+                  const sc = sampleCoords[k];
+                  winScratch.x = sc.x;
+                  winScratch.y = sc.y;
+                  const hit = viewer.scene.pickPosition(winScratch, pickedScratch);
+                  if (!hit || !Number.isFinite(hit.x) || !Number.isFinite(hit.y) || !Number.isFinite(hit.z)) {
+                    continue;
+                  }
+                  Cesium.Matrix4.multiplyByPoint(fixedToEnuOrigin, hit, enuScratch);
+                  const pixIdx = (sc.y * targetW + sc.x) * 4;
+                  pointAccumulator.addSample(
+                    enuScratch.x,
+                    enuScratch.y,
+                    enuScratch.z,
+                    framePixels[pixIdx],
+                    framePixels[pixIdx + 1],
+                    framePixels[pixIdx + 2]
+                  );
+                }
+              } catch {
+                // Ignore isolated frame readback errors; final count is logged honestly
+              }
+            }
+
+            const creditRect = compositeCreditsOntoFrame(
+              outputCtx,
+              targetW,
+              targetH,
+              container,
+              logoSafetyCache
+            );
+            if (creditRect && creditRect.width > 0 && creditRect.height > 0) {
+              const pad = 4;
+              const minX = Math.max(0, Math.floor(creditRect.x - pad));
+              const minY = Math.max(0, Math.floor(creditRect.y - pad));
+              const maxX = Math.min(targetW, Math.ceil(creditRect.x + creditRect.width + pad));
+              const maxY = Math.min(targetH, Math.ceil(creditRect.y + creditRect.height + pad));
+              if (!attributionUnionRect) {
+                attributionUnionRect = { minX, minY, maxX, maxY };
+              } else {
+                attributionUnionRect.minX = Math.min(attributionUnionRect.minX, minX);
+                attributionUnionRect.minY = Math.min(attributionUnionRect.minY, minY);
+                attributionUnionRect.maxX = Math.max(attributionUnionRect.maxX, maxX);
+                attributionUnionRect.maxY = Math.max(attributionUnionRect.maxY, maxY);
+              }
+            }
+
             try {
               pngBlob = await captureCanvasPngBlob(outputCanvas);
             } catch {
@@ -4451,15 +4642,63 @@ let cameraPathRemove: (() => void) | null = null;
         return stats;
       };
 
-      const trainingStats = await capturePosePass(poses, 'Capturing Studio view', 0);
+      const trainingStats = await capturePosePass(poses, 'Capturing Studio view', 0, true);
       const heldOutStats =
         includeHeldOut && heldOutPoses.length > 0 && !geoBoxCaptureCancelled
-          ? await capturePosePass(heldOutPoses, 'Capturing Held-out view', poses.length)
+          ? await capturePosePass(heldOutPoses, 'Capturing Held-out view', poses.length, false)
           : createPassStats();
 
       if (!geoBoxCaptureCancelled && trainingStats.frameFileNames.length > 0) {
         const finishedAt = new Date().toISOString();
-        const buildBundleRenderLog = (stats: BundleCapturePassStats, outputMode: string) => {
+        const capturedTrainingPoses =
+          trainingStats.capturedPoses.length === trainingStats.frameFileNames.length
+            ? trainingStats.capturedPoses
+            : poses.slice(0, trainingStats.frameFileNames.length);
+        const capturedHeldOutPoses =
+          heldOutStats.capturedPoses.length === heldOutStats.frameFileNames.length
+            ? heldOutStats.capturedPoses
+            : heldOutPoses.slice(0, heldOutStats.frameFileNames.length);
+
+        const realSurfacePoints = pointAccumulator.toPoints(65000);
+        const pointCloudStats = pointAccumulator.getStats();
+        const pointCloudSource: 'cesium-surface-pick' | 'none' =
+          realSurfacePoints.length > 0 ? 'cesium-surface-pick' : 'none';
+        const plyFilePath = realSurfacePoints.length > 0 ? 'points3d.ply' : undefined;
+
+        // Build clean binary PNG mask covering strictly the attribution bar (white=keep, black=ignore)
+        let attributionMaskBytes: Uint8Array | null = null;
+        let attributionMaskPath: string | undefined;
+        if (attributionUnionRect) {
+          try {
+            const maskCanvas = document.createElement('canvas');
+            maskCanvas.width = targetW;
+            maskCanvas.height = targetH;
+            const maskCtx = maskCanvas.getContext('2d');
+            if (maskCtx) {
+              maskCtx.fillStyle = '#ffffff';
+              maskCtx.fillRect(0, 0, targetW, targetH);
+              maskCtx.fillStyle = '#000000';
+              maskCtx.fillRect(
+                attributionUnionRect.minX,
+                attributionUnionRect.minY,
+                attributionUnionRect.maxX - attributionUnionRect.minX,
+                attributionUnionRect.maxY - attributionUnionRect.minY
+              );
+              const maskBlob = await captureCanvasPngBlob(maskCanvas);
+              attributionMaskBytes = new Uint8Array(await maskBlob.arrayBuffer());
+              attributionMaskPath = 'masks/attribution_mask.png';
+            }
+          } catch {
+            attributionMaskBytes = null;
+            attributionMaskPath = undefined;
+          }
+        }
+
+        const buildBundleRenderLog = (
+          stats: BundleCapturePassStats,
+          outputMode: string,
+          includePointCloudMeta: boolean
+        ) => {
           const firstFovRad = stats.perFrameFovRad.length > 0 ? stats.perFrameFovRad[0] : null;
           const firstFovDeg = stats.perFrameFovDeg.length > 0 ? stats.perFrameFovDeg[0] : null;
           const maxOverlaySplatCount = stats.perFrameSplatCount.reduce(
@@ -4472,6 +4711,16 @@ let cameraPathRemove: (() => void) | null = null;
             resolution: [targetW, targetH] as [number, number],
             cleanRender: true,
             trainingMode,
+            cameraPoseSource: 'cesium-live-readback',
+            ...(includePointCloudMeta
+              ? {
+                  pointCloudSource,
+                  pointCloudCount: realSurfacePoints.length,
+                  pointCloudStats,
+                  plyFilePath: plyFilePath ?? null,
+                  attributionMaskPath: attributionMaskPath ?? null,
+                }
+              : {}),
             helperEntitiesVisibleAtCapture: stats.helperEntitiesVisibleAtCapture,
             timeouts: stats.timeouts,
             timedOutViews: stats.timedOutViews,
@@ -4498,22 +4747,34 @@ let cameraPathRemove: (() => void) | null = null;
           baseHeightMeters: m.baseEllipsoidalMeters,
         };
         const anchorsJson = buildGeoBoxAnchorsJson(boxSnapshot);
-        const cameraMatricesJson = buildGeoBoxCameraMatricesJson(boxSnapshot, poses);
-        const trajectoryJson = buildGeoBoxTrajectoryJson(boxSnapshot, poses, [targetW, targetH]);
-        const bundleManifest = buildSplatStudioManifest(boxSnapshot, poses, [targetW, targetH]);
-        const cameraPathJson = buildGeoBoxCameraPathJson(boxSnapshot, poses, [targetW, targetH]);
+        const cameraMatricesJson = buildGeoBoxCameraMatricesJson(boxSnapshot, capturedTrainingPoses);
+        const trajectoryJson = buildGeoBoxTrajectoryJson(
+          boxSnapshot,
+          capturedTrainingPoses,
+          [targetW, targetH]
+        );
+        const bundleManifest = buildSplatStudioManifest(
+          boxSnapshot,
+          capturedTrainingPoses,
+          [targetW, targetH]
+        );
+        const cameraPathJson = buildGeoBoxCameraPathJson(
+          boxSnapshot,
+          capturedTrainingPoses,
+          [targetW, targetH]
+        );
         const geoJson = buildGeoBoxGeoJson(boxSnapshot);
         // Training manifests strictly include ONLY training poses (never held-out poses)
-        const transformsJson = buildNerfstudioTransformsJson(poses, {
+        const transformsJson = buildNerfstudioTransformsJson(capturedTrainingPoses, {
           siteName: m.name,
           anchor,
+          plyFilePath,
+          maskPath: attributionMaskPath,
+          pointCloudSource,
+          pointCloudCount: realSurfacePoints.length,
         });
-        const colmapSparse = buildColmapSparseTextFiles(poses, {
-          widthMeters: m.widthMeters,
-          depthMeters: m.depthMeters,
-          heightMeters: m.heightMeters,
-        });
-        const renderLogJson = buildBundleRenderLog(trainingStats, 'capture-bundle-zip');
+        const colmapSparse = buildColmapSparseTextFiles(capturedTrainingPoses, realSurfacePoints);
+        const renderLogJson = buildBundleRenderLog(trainingStats, 'capture-bundle-zip', true);
 
         const manifestEntries: ZipEntryInput[] = [
           {
@@ -4532,6 +4793,22 @@ let cameraPathRemove: (() => void) | null = null;
             name: 'transforms.json',
             data: encoder.encode(JSON.stringify(transformsJson, null, 2)),
           },
+          ...(realSurfacePoints.length > 0
+            ? [
+                {
+                  name: 'points3d.ply',
+                  data: encodeBinaryPlyPointCloud(realSurfacePoints),
+                },
+              ]
+            : []),
+          ...(attributionMaskBytes && attributionMaskPath
+            ? [
+                {
+                  name: attributionMaskPath,
+                  data: attributionMaskBytes,
+                },
+              ]
+            : []),
           {
             name: 'sparse/0/cameras.txt',
             data: encoder.encode(colmapSparse.camerasTxt),
@@ -4568,18 +4845,22 @@ let cameraPathRemove: (() => void) | null = null;
 
         if (includeHeldOut && heldOutStats.frameFileNames.length > 0) {
           const heldOutTransformsJson = buildNerfstudioTransformsJson(
-            heldOutPoses.map((p) => ({
+            capturedHeldOutPoses.map((p) => ({
               ...p,
               fileName: p.fileName.replace(/^heldout\//, ''),
             })),
             {
               siteName: m.name,
               anchor,
+              maskPath: attributionMaskPath ? `../${attributionMaskPath}` : undefined,
+              pointCloudSource,
+              pointCloudCount: realSurfacePoints.length,
             }
           );
           const heldOutRenderLogJson = buildBundleRenderLog(
             heldOutStats,
-            'capture-bundle-heldout'
+            'capture-bundle-heldout',
+            false
           );
           manifestEntries.push(
             {
@@ -4650,15 +4931,25 @@ let cameraPathRemove: (() => void) | null = null;
         const totalTimedOutViews =
           trainingStats.timedOutViews.length + heldOutStats.timedOutViews.length;
         const bundleTimeoutWarning = formatTimeoutWarningToast(totalTimedOutViews, 'view');
+        const ptsSummary =
+          realSurfacePoints.length > 0
+            ? `${realSurfacePoints.length.toLocaleString()} surface pts`
+            : '0 surface pts';
         showToast(
-          `Studio Bundle ready (${activeSurvey.surveyId}): ${poses.length} views${heldOutSuffix} @ ${targetW}×${targetH} (${formatFileSizeMb(zipBlob.size)})`
+          `Studio Bundle ready (${activeSurvey.surveyId}): ${poses.length} views${heldOutSuffix} · ${ptsSummary} @ ${targetW}×${targetH} (${formatFileSizeMb(zipBlob.size)})`
         );
+        if (realSurfacePoints.length === 0) {
+          showToast(
+            'Warning: 0 3D surface points were sampled (WebGL depth picking unavailable); points3d.ply was omitted.',
+            'warn'
+          );
+        }
         if (bundleTimeoutWarning) {
           showToast(bundleTimeoutWarning, 'warn');
         }
         logEvent(
-          `Exported Splat Studio Bundle "${fileName}" linked to survey "${activeSurvey.surveyId}" (${poses.length} PNG views${heldOutSuffix}, ${targetW}×${targetH}, trainingMode=${trainingMode}, timedOutViews=${totalTimedOutViews}).`,
-          totalTimedOutViews > 0 ? 'warn' : 'ok'
+          `Exported Splat Studio Bundle "${fileName}" linked to survey "${activeSurvey.surveyId}" (${poses.length} PNG views${heldOutSuffix}, ${realSurfacePoints.length} sampled 3D surface points, ${targetW}×${targetH}, trainingMode=${trainingMode}, timedOutViews=${totalTimedOutViews}).`,
+          totalTimedOutViews > 0 || realSurfacePoints.length === 0 ? 'warn' : 'ok'
         );
       } else if (geoBoxCaptureCancelled) {
         showToast('Studio Bundle capture canceled.');

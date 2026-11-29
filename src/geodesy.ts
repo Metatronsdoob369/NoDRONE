@@ -479,20 +479,25 @@ export function openCvToOpenGlC2W(c2wCv: readonly number[]): number[] {
 /**
  * Builds a 4x4 row-major camera-to-world matrix in local ENU (Z-up) for a level camera
  * at `camEnu` looking at `targetEnu`.
+ *
+ * For near-nadir / zenith views (`|fwd.z| > 0.9995`), `upHintEnu` sets the desired
+ * camera "up" direction in ENU (defaults to North `[0, 1, 0]` for backwards compatibility;
+ * pass `[-sin(az), -cos(az), 0]` to match Cesium's `heading = (az + 180) % 360`).
  */
 export function buildLookAtC2W(
   camEnu: Vec3,
   targetEnu: Vec3,
-  convention: CameraConvention = 'opencv'
+  convention: CameraConvention = 'opencv',
+  upHintEnu?: Vec3
 ): number[] {
   const fwd = normalize3(sub3(targetEnu, camEnu));
   let right: Vec3;
   let down: Vec3;
 
   if (Math.abs(fwd[2]) > 0.9995) {
-    // Near-nadir or zenith: align camera "up" with North (+Y in ENU)
-    const northUp: Vec3 = [0, 1, 0];
-    right = normalize3(cross3(fwd, northUp));
+    const preferredUp: Vec3 =
+      upHintEnu && norm3(upHintEnu) > 1e-6 ? normalize3(upHintEnu) : [0, 1, 0];
+    right = normalize3(cross3(fwd, preferredUp));
     down = normalize3(cross3(fwd, right));
   } else {
     const worldUp: Vec3 = [0, 0, 1];
