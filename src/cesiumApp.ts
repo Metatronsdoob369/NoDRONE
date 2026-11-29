@@ -98,6 +98,7 @@ import {
   encodeBinaryPlyPointCloud,
   SurfacePointAccumulator,
 } from './surfacePointCloud';
+import { comparePlannedVsCesium, resolveCapturedPoses, type CapturedPose } from './poseReadback';
 import {
   applyCaptureGoogleTilesetCache,
   applyTrainingModeSceneSettings,
@@ -3864,7 +3865,8 @@ let cameraPathRemove: (() => void) | null = null;
 
   function buildGeoBoxCameraMatricesJson(
     box: GeoDrawBoxState,
-    poses: GeoBoxRigPose[]
+    poses: GeoBoxRigPose[],
+    plannedPoses?: GeoBoxRigPose[]
   ): CameraMatricesDocument {
     const m = computeGeoBoxMetrics(box);
     const originLat = round7(m.centerLat);
@@ -3906,11 +3908,10 @@ let cameraPathRemove: (() => void) | null = null;
         source:
           'NoDRONE Geo-Coordinate Draw Box orbital rig computed in WGS84 ellipsoidal ECEF->ENU frame',
       },
-      verification: computePoseVerificationStats(
-        poses,
-        [0, 0, roundTo(m.heightMeters * 0.5, 4)],
-        origin
-      ),
+      verification: {
+        ...computePoseVerificationStats(poses, [0, 0, roundTo(m.heightMeters * 0.5, 4)], origin),
+        ...(plannedPoses ? { planned_vs_cesium: comparePlannedVsCesium(plannedPoses, poses) } : {}),
+      },
       anchors_enu: anchorsEnu,
       frames: poses.map((p, i) => ({
         frame: i,
@@ -4245,7 +4246,7 @@ let cameraPathRemove: (() => void) | null = null;
       perFrameSplatCount: number[];
       helperEntitiesVisibleAtCapture: number[];
       frameFileNames: string[];
-      capturedPoses: GeoBoxRigPose[];
+      capturedPoses: CapturedPose<GeoBoxRigPose>[];
       anyOverlaySplats: boolean;
     }
 
@@ -4294,10 +4295,14 @@ let cameraPathRemove: (() => void) | null = null;
     let attributionUnionRect: { minX: number; minY: number; maxX: number; maxY: number } | null =
       null;
 
-    const readBackLiveCesiumPose = (basePose: GeoBoxRigPose): GeoBoxRigPose => {
+    const readBackLiveCesiumPose = (basePose: GeoBoxRigPose): CapturedPose<GeoBoxRigPose> => {
       const cam = viewer.camera;
       if (!cam?.positionWC || !cam?.rightWC || !cam?.upWC || !cam?.directionWC) {
-        return basePose;
+        return {
+          pose: basePose,
+          source: 'planned-fallback',
+          reason: 'Cesium camera position/right/up/direction vectors missing after render',
+        };
       }
       const posEnuVec = Cesium.Matrix4.multiplyByPoint(
         fixedToEnuOrigin,
@@ -4345,7 +4350,7 @@ let cameraPathRemove: (() => void) | null = null;
       const liveK = computePinholeK(targetW, targetH, liveFovyDeg);
       const carto = Cesium.Cartographic.fromCartesian(cam.positionWC);
 
-      return {
+      const livePose: GeoBoxRigPose = {
         ...basePose,
         lat: carto ? Number(Cesium.Math.toDegrees(carto.latitude).toFixed(7)) : basePose.lat,
         lon: carto ? Number(Cesium.Math.toDegrees(carto.longitude).toFixed(7)) : basePose.lon,
@@ -4364,6 +4369,7 @@ let cameraPathRemove: (() => void) | null = null;
           lookAt: basePose.threeJsLocalMeters.lookAt,
         },
       };
+      return { pose: livePose, source: 'cesium-live-readback' };
     };
 
     const updateProgress = (step: number, label: string) => {
@@ -4650,14 +4656,17 @@ let cameraPathRemove: (() => void) | null = null;
 
       if (!geoBoxCaptureCancelled && trainingStats.frameFileNames.length > 0) {
         const finishedAt = new Date().toISOString();
-        const capturedTrainingPoses =
-          trainingStats.capturedPoses.length === trainingStats.frameFileNames.length
-            ? trainingStats.capturedPoses
-            : poses.slice(0, trainingStats.frameFileNames.length);
-        const capturedHeldOutPoses =
-          heldOutStats.capturedPoses.length === heldOutStats.frameFileNames.length
-            ? heldOutStats.capturedPoses
-            : heldOutPoses.slice(0, heldOutStats.frameFileNames.length);
+        // Throws (aborting the bundle) if any frame lacks a live Cesium pose — never export planned cameras silently
+        const capturedTrainingPoses = resolveCapturedPoses(
+          trainingStats.frameFileNames,
+          trainingStats.capturedPoses,
+          'training'
+        );
+        const capturedHeldOutPoses = resolveCapturedPoses(
+          heldOutStats.frameFileNames,
+          heldOutStats.capturedPoses,
+          'held-out'
+        );
 
         const realSurfacePoints = pointAccumulator.toPoints(65000);
         const pointCloudStats = pointAccumulator.getStats();
@@ -4747,7 +4756,7 @@ let cameraPathRemove: (() => void) | null = null;
           baseHeightMeters: m.baseEllipsoidalMeters,
         };
         const anchorsJson = buildGeoBoxAnchorsJson(boxSnapshot);
-        const cameraMatricesJson = buildGeoBoxCameraMatricesJson(boxSnapshot, capturedTrainingPoses);
+        const cameraMatricesJson = buildGeoBoxCameraMatricesJson(boxSnapshot, capturedTrainingPoses, poses);
         const trajectoryJson = buildGeoBoxTrajectoryJson(
           boxSnapshot,
           capturedTrainingPoses,

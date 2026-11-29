@@ -9,6 +9,8 @@
  * Not for quotable measurements (quotable: false).
  */
 
+import type { PlannedVsCesiumReport } from './poseReadback';
+
 export const WGS84_A = 6378137.0; // Semi-major axis (meters)
 export const WGS84_F = 1.0 / 298.257223563; // Flattening
 export const WGS84_E2 = 2.0 * WGS84_F - WGS84_F * WGS84_F; // First eccentricity squared
@@ -89,6 +91,8 @@ export interface CameraMatricesDocument {
     max_forward_error_deg_vs_camera_target: number;
     max_roll_deg: number;
     max_position_diff_m_es_vs_latlon: number;
+    /** Independent check: planned pose vs pose read back from the live Cesium camera (Geo-Box bundles only). */
+    planned_vs_cesium?: PlannedVsCesiumReport;
   };
   anchors_enu: AnchorEnu[];
   frames: CameraMatrixFrame[];
