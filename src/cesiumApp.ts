@@ -595,6 +595,7 @@ let cameraPathRemove: (() => void) | null = null;
 
   // Transparent Three.js WebGPU / WebGL2 Gaussian Splat Overlay Manager
   let splatOverlay: SplatOverlayManager | null = null;
+  let suppressSplatOverlayRender = false;
 
   // Map Labels Overlay & Live Reverse-Geocode Location State
   let mapLabelsEnabled = true;
@@ -2433,7 +2434,7 @@ let cameraPathRemove: (() => void) | null = null;
         if (outputCtx) {
           outputCtx.clearRect(0, 0, targetW, targetH);
           outputCtx.drawImage(canvas, 0, 0, targetW, targetH);
-          if (overlayCanvas) {
+          if (overlayCanvas && overlayCanvas !== canvas) {
             try {
               outputCtx.drawImage(overlayCanvas, 0, 0, targetW, targetH);
             } catch {
@@ -2677,7 +2678,7 @@ let cameraPathRemove: (() => void) | null = null;
       if (outCtx) {
         outCtx.clearRect(0, 0, targetW, targetH);
         outCtx.drawImage(cesiumCanvas, 0, 0, targetW, targetH);
-        if (overlayCanvas) {
+        if (overlayCanvas && overlayCanvas !== cesiumCanvas) {
           try {
             outCtx.drawImage(overlayCanvas, 0, 0, targetW, targetH);
           } catch {
@@ -4532,11 +4533,17 @@ let cameraPathRemove: (() => void) | null = null;
             Number.isFinite(appliedFov) ? Number(Cesium.Math.toDegrees(appliedFov).toFixed(3)) : 0
           );
 
-          // Re-hide every helper entity + map labels right before capture, flush EntityVisualizer, then render once
+          // Re-hide every helper entity + map labels right before capture, flush EntityVisualizer, then render once.
+          // While Training mode is ON, suppress splat drawing during Cesium's postRender so training frames stay pure 3D Tiles.
           hideAllHelperGraphicsForCleanRender();
           stats.helperEntitiesVisibleAtCapture.push(countVisibleHelperEntities());
           viewer.dataSourceDisplay?.update?.(viewer.clock.currentTime);
-          viewer.scene.render();
+          if (trainingMode) suppressSplatOverlayRender = true;
+          try {
+            viewer.scene.render();
+          } finally {
+            suppressSplatOverlayRender = false;
+          }
           stats.perViewTileStats.push(readCaptureTilesetStats(viewer, extraTilesets));
 
           // Read back the exact live Cesium WebGL camera pose so exported matrices match rendered pixels to machine precision
@@ -4557,7 +4564,7 @@ let cameraPathRemove: (() => void) | null = null;
           if (outputCtx) {
             outputCtx.clearRect(0, 0, targetW, targetH);
             outputCtx.drawImage(canvas, 0, 0, targetW, targetH);
-            if (overlayCanvas) {
+            if (overlayCanvas && overlayCanvas !== canvas) {
               try {
                 outputCtx.drawImage(overlayCanvas, 0, 0, targetW, targetH);
               } catch {
@@ -5685,17 +5692,19 @@ let cameraPathRemove: (() => void) | null = null;
         if (ionStatusText) ionStatusText.textContent = 'OSM Globe (No ion Token)';
       }
 
-      // Initialize transparent Three.js WebGPU / WebGL2 Gaussian Splat overlay stacked over #cesium-container
+      // Initialize SparkJS Gaussian Splat overlay on Cesium's own WebGL2 context (depth-occluded, no stacked canvas)
       const cesiumHost = document.getElementById('cesium-container');
       if (cesiumHost) {
-        splatOverlay = createSplatOverlayManager(cesiumHost, { onLog: logEvent });
+        splatOverlay = createSplatOverlayManager(cesiumHost, { viewer, onLog: logEvent });
       }
 
       // Scene hooks: Pre-update for Drone Flight, Post-render for Splat Overlay + Telemetry, Camera listeners for Horizon Culling, Weather & Location Sync
       viewer.camera.percentageChanged = 0.05;
       viewer.scene.preUpdate.addEventListener(handlePreUpdate);
       viewer.scene.postRender.addEventListener(() => {
-        splatOverlay?.renderFrame(viewer);
+        if (!suppressSplatOverlayRender) {
+          splatOverlay?.renderFrame(viewer);
+        }
         updateTelemetry();
       });
       viewer.camera.changed.addEventListener(updateMapLabelHorizonVisibility);

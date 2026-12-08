@@ -1,12 +1,16 @@
 /**
- * Transparent Three.js WebGL2 + SparkJS Gaussian Splat Overlay for NoDRONE.
+ * Cesium-Depth-Aware SparkJS Gaussian Splat Overlay for NoDRONE.
  *
- * - Stacked directly on top of `#cesium-container` (`pointer-events: none`)
+ * - Draws directly into Cesium's own WebGL2 context (`viewer.scene.context._gl`)
+ *   on `viewer.scene.canvas` — no separate stacked canvas.
+ * - Samples Cesium's resolved terrain + 3D Tiles depth buffer (`globeDepthTexture`
+ *   with `depthStencilTexture` fallback) in SparkJS's fragment shader so terrain,
+ *   buildings, and 3D Tiles properly occlude splats behind them.
  * - Tracks Cesium's camera every frame in a local East-North-Up (ENU) frame
- *   centered on the active survey's Geo-Box / splat anchor to avoid float jitter
- * - Renders `.spz`, `.sog`, `.ply` (standard & compressed), `.splat`, `.ksplat`,
- *   and `.rad` via `@sparkjsdev/spark` at full native resolution with zero
- *   destructive downsampling or covariance inflation.
+ *   centered on the active survey's Geo-Box / splat anchor to avoid float jitter.
+ * - Enables SparkJS LoD (`enableLod: true`) and streams remote `.rad` archives
+ *   by URL with `paged: true` via HTTP Range requests instead of downloading the
+ *   entire file up front.
  */
 
 import * as THREE from 'three';
@@ -27,7 +31,7 @@ import type { LogLevel, SplatOriginMode, SplatUpAxis, SurveySplatAnchor } from '
 
 export type OverlaySplatFormat = 'spz' | 'sog' | 'ply' | 'splat' | 'ksplat' | 'rad';
 
-export type SplatOverlayBackend = 'spark-webgl2' | 'webgpu' | 'webgl2';
+export type SplatOverlayBackend = 'spark-cesium-webgl2' | 'spark-webgl2' | 'webgpu' | 'webgl2';
 
 export interface CesiumCameraPose {
   positionWC: Vec3;
@@ -71,6 +75,7 @@ export interface LoadedSplatResult {
   boundsSizeMeters: Vec3;
   anchor: SurveySplatAnchor;
   backend: SplatOverlayBackend;
+  isPaged?: boolean;
 }
 
 export interface ActiveSplatStats {
@@ -80,6 +85,18 @@ export interface ActiveSplatStats {
   surveyId: string | null;
   sourceKey: string | null;
   backend: SplatOverlayBackend | 'uninitialized';
+  depthOcclusionActive: boolean;
+}
+
+export interface CesiumDepthInfo {
+  glTexture: WebGLTexture | null;
+  width: number;
+  height: number;
+  isPackedRgba: boolean;
+  useLogDepth: boolean;
+  near: number;
+  far: number;
+  log2FarDepthFromNearPlusOne: number;
 }
 
 export interface SplatOverlayManager {
@@ -106,7 +123,7 @@ export interface SplatOverlayManager {
 }
 
 // ============================================================================
-// Pure ENU Anchor, Format Detection & Camera Sync Math (Node/Vitest safe)
+// Pure ENU Anchor, Format Detection, Depth Math & Camera Sync (Node/Vitest safe)
 // ============================================================================
 
 /**
@@ -146,6 +163,272 @@ export function overlayFormatToSparkFileType(format: OverlaySplatFormat): SplatF
       return SplatFileType.RAD;
   }
 }
+
+/**
+ * Converts a Three.js clip-space `ndcZ` in `[-1, 1]` to positive eye-space distance
+ * in meters along the camera forward axis, given perspective `[near, far]`.
+ */
+export function computeThreeEyeDepthMeters(ndcZ: number, near: number, far: number): number {
+  const depth01 = Math.max(0, Math.min(1, ndcZ * 0.5 + 0.5));
+  const denom = Math.max(1e-6, far - depth01 * (far - near));
+  return (near * far) / denom;
+}
+
+/**
+ * Unpacks Cesium's `czm_packDepth` RGBA8 value (each channel normalized in `[0, 1]`)
+ * back into scalar depth in `[0, 1)`. Returns `0` for packed sky (`1.0`).
+ */
+export function unpackCesiumRgbaDepth(r: number, g: number, b: number, a: number): number {
+  return r + g / 255 + b / 65025 + a / 16581375;
+}
+
+/**
+ * Converts a raw Cesium depth buffer value (`[0, 1]`) to positive eye-space distance
+ * in meters, supporting both Cesium's logarithmic depth buffer (`czm_reverseLogDepth`)
+ * and standard hyperbolic perspective depth.
+ * Returns `Infinity` for sky/background depth (`>= 0.99999`, or `<= 0` when packed RGBA).
+ */
+export function computeCesiumEyeDepthMeters(
+  rawDepth: number,
+  near: number,
+  far: number,
+  useLogDepth: boolean,
+  log2FarDepthFromNearPlusOne?: number,
+  isPackedRgba = false
+): number {
+  if ((isPackedRgba && rawDepth <= 0) || rawDepth >= 0.99999) {
+    return Number.POSITIVE_INFINITY;
+  }
+  if (useLogDepth) {
+    const log2Span =
+      typeof log2FarDepthFromNearPlusOne === 'number' &&
+      Number.isFinite(log2FarDepthFromNearPlusOne) &&
+      log2FarDepthFromNearPlusOne > 0
+        ? log2FarDepthFromNearPlusOne
+        : Math.log2(Math.max(2, far - near + 1));
+    const depthFromNear = Math.pow(2, rawDepth * log2Span) - 1;
+    return depthFromNear + near;
+  }
+  const denom = Math.max(1e-6, far - rawDepth * (far - near));
+  return (near * far) / denom;
+}
+
+/**
+ * Extracts Cesium's live resolved terrain + 3D Tiles depth texture and frustum
+ * depth parameters from a CesiumJS Viewer after `scene.render()`.
+ *
+ * Prefers `context.uniformState.globeDepthTexture` (RGBA8 packed depth that Cesium
+ * populates for globe terrain and merges with 3D Tiles via `executeUpdateDepth`,
+ * even when `globe.depthTestAgainstTerrain === false`), falling back to the raw
+ * hardware `depthStencilTexture` on `view.globeDepth` or `view.sceneFramebuffer`.
+ */
+export function extractCesiumDepthInfo(viewer: any): CesiumDepthInfo {
+  const scene = viewer?.scene;
+  const context = scene?.context;
+  const uniformState = context?.uniformState;
+  const view = scene?._view ?? scene?.view;
+  const frustum = viewer?.camera?.frustum;
+
+  const useLogDepth = Boolean(scene?.frameState?.useLogDepth ?? scene?.logarithmicDepthBuffer);
+
+  const curFrustum = uniformState?.currentFrustum;
+  const firstFrustumCmd = view?.frustumCommandsList?.[0];
+  const nearCandidate =
+    typeof curFrustum?.x === 'number' && Number.isFinite(curFrustum.x) && curFrustum.x > 0
+      ? curFrustum.x
+      : typeof firstFrustumCmd?.near === 'number' &&
+          Number.isFinite(firstFrustumCmd.near) &&
+          firstFrustumCmd.near > 0
+        ? firstFrustumCmd.near
+        : typeof frustum?.near === 'number' && Number.isFinite(frustum.near) && frustum.near > 0
+          ? frustum.near
+          : 0.1;
+
+  const farCandidate =
+    typeof curFrustum?.y === 'number' &&
+    Number.isFinite(curFrustum.y) &&
+    curFrustum.y > nearCandidate
+      ? curFrustum.y
+      : typeof firstFrustumCmd?.far === 'number' &&
+          Number.isFinite(firstFrustumCmd.far) &&
+          firstFrustumCmd.far > nearCandidate
+        ? firstFrustumCmd.far
+        : typeof frustum?.far === 'number' &&
+            Number.isFinite(frustum.far) &&
+            frustum.far > nearCandidate
+          ? frustum.far
+          : Math.max(nearCandidate + 1000, 1e7);
+
+  const log2SpanCandidate = uniformState?.log2FarDepthFromNearPlusOne;
+  const log2FarDepthFromNearPlusOne =
+    typeof log2SpanCandidate === 'number' &&
+    Number.isFinite(log2SpanCandidate) &&
+    log2SpanCandidate > 0
+      ? log2SpanCandidate
+      : Math.log2(Math.max(2, farCandidate - nearCandidate + 1));
+
+  // 1. Primary: Cesium's packed RGBA globe+3DTiles depth texture (`czm_globeDepthTexture`)
+  const defaultTex = context?.defaultTexture;
+  const globeDepthTex = uniformState?.globeDepthTexture;
+  if (
+    globeDepthTex &&
+    globeDepthTex !== defaultTex &&
+    globeDepthTex._texture &&
+    typeof globeDepthTex.width === 'number' &&
+    globeDepthTex.width > 0 &&
+    typeof globeDepthTex.height === 'number' &&
+    globeDepthTex.height > 0
+  ) {
+    return {
+      glTexture: globeDepthTex._texture as WebGLTexture,
+      width: globeDepthTex.width,
+      height: globeDepthTex.height,
+      isPackedRgba: true,
+      useLogDepth,
+      near: nearCandidate,
+      far: farCandidate,
+      log2FarDepthFromNearPlusOne,
+    };
+  }
+
+  // 2. Fallback: raw hardware DEPTH24_STENCIL8 texture on globeDepth or sceneFramebuffer
+  const rawDepthTex =
+    view?.globeDepth?.depthStencilTexture ??
+    view?.globeDepth?.colorFramebufferManager?.getDepthStencilTexture?.() ??
+    view?.sceneFramebuffer?.depthStencilTexture ??
+    view?.sceneFramebuffer?._colorFramebuffer?.getDepthStencilTexture?.();
+
+  if (
+    rawDepthTex &&
+    rawDepthTex !== defaultTex &&
+    rawDepthTex._texture &&
+    typeof rawDepthTex.width === 'number' &&
+    rawDepthTex.width > 0 &&
+    typeof rawDepthTex.height === 'number' &&
+    rawDepthTex.height > 0
+  ) {
+    return {
+      glTexture: rawDepthTex._texture as WebGLTexture,
+      width: rawDepthTex.width,
+      height: rawDepthTex.height,
+      isPackedRgba: false,
+      useLogDepth,
+      near: nearCandidate,
+      far: farCandidate,
+      log2FarDepthFromNearPlusOne,
+    };
+  }
+
+  return {
+    glTexture: null,
+    width: 1,
+    height: 1,
+    isPackedRgba: false,
+    useLogDepth,
+    near: nearCandidate,
+    far: farCandidate,
+    log2FarDepthFromNearPlusOne,
+  };
+}
+
+/**
+ * SparkJS GLSL3 fragment shader extended with metric Cesium depth-buffer occlusion
+ * against Cesium's terrain + 3D Tiles depth texture (`uCesiumDepthTex`).
+ */
+export const CESIUM_DEPTH_SPLAT_FRAGMENT_SHADER = `precision highp float;
+precision highp int;
+
+#include <splatDefines>
+
+uniform float near;
+uniform float far;
+uniform vec2 renderSize;
+uniform bool encodeLinear;
+uniform float time;
+uniform bool debugFlag;
+uniform float maxStdDev;
+uniform float minAlpha;
+uniform bool disableFalloff;
+uniform float falloff;
+
+uniform sampler2D uCesiumDepthTex;
+uniform float uCesiumDepthEnabled;
+uniform float uCesiumDepthIsPacked;
+uniform float uCesiumUseLogDepth;
+uniform float uCesiumNear;
+uniform float uCesiumFar;
+uniform float uCesiumLog2FarDepthFromNearPlusOne;
+uniform vec2 uCesiumDepthSize;
+
+out vec4 fragColor;
+
+in vec4 vRgba;
+in vec2 vSplatUv;
+in vec3 vNdc;
+flat in uint vSplatIndex;
+flat in float adjustedStdDev;
+
+#include <logdepthbuf_pars_fragment>
+
+void main() {
+    vec4 rgba = vRgba;
+
+    float z2 = dot(vSplatUv, vSplatUv);
+    if (z2 > (adjustedStdDev * adjustedStdDev)) {
+        discard;
+    }
+
+    if (rgba.a <= 1.0) {
+        rgba.a = mix(rgba.a, rgba.a * exp(-0.5 * z2), falloff);
+    } else {
+        float a = exp((rgba.a * rgba.a - 1.0) / 2.718281828459045);
+        float alpha = 1.0 - pow(1.0 - exp(-0.5 * z2), a);
+        rgba.a = mix(1.0, alpha, falloff);
+    }
+
+    if (rgba.a < minAlpha) {
+        discard;
+    }
+
+    if (uCesiumDepthEnabled > 0.5) {
+        vec2 depthUv = clamp(gl_FragCoord.xy / max(vec2(1.0), renderSize), vec2(0.0), vec2(1.0));
+        ivec2 maxCoord = max(ivec2(0), ivec2(uCesiumDepthSize) - ivec2(1));
+        ivec2 depthCoord = clamp(ivec2(depthUv * uCesiumDepthSize), ivec2(0), maxCoord);
+        vec4 depthSample = texelFetch(uCesiumDepthTex, depthCoord, 0);
+        float cesiumRawDepth = uCesiumDepthIsPacked > 0.5
+            ? dot(depthSample, vec4(1.0, 1.0 / 255.0, 1.0 / 65025.0, 1.0 / 16581375.0))
+            : depthSample.r;
+        bool isSky = (uCesiumDepthIsPacked > 0.5 && cesiumRawDepth <= 0.0) || cesiumRawDepth >= 0.99999;
+        if (!isSky) {
+            float cesiumEyeDepth;
+            if (uCesiumUseLogDepth > 0.5) {
+                float log2Depth = cesiumRawDepth * uCesiumLog2FarDepthFromNearPlusOne;
+                cesiumEyeDepth = (exp2(log2Depth) - 1.0) + uCesiumNear;
+            } else {
+                cesiumEyeDepth = (uCesiumNear * uCesiumFar) /
+                    max(1e-6, uCesiumFar - cesiumRawDepth * (uCesiumFar - uCesiumNear));
+            }
+            // gl_Position.w in Spark's splatVertex is clipCenter.w (exact linear eye-space distance in meters),
+            // so 1.0 / gl_FragCoord.w avoids hyperbolic near/far precision loss at large Cesium far planes.
+            float splatEyeDepth = 1.0 / max(1e-7, gl_FragCoord.w);
+            if (splatEyeDepth > cesiumEyeDepth) {
+                discard;
+            }
+        }
+    }
+
+    if (encodeLinear) {
+        rgba.rgb = srgbToLinear(rgba.rgb);
+    }
+
+    #ifdef PREMULTIPLIED_ALPHA
+        fragColor = vec4(rgba.rgb * rgba.a, rgba.a);
+    #else
+        fragColor = rgba;
+    #endif
+
+    #include <logdepthbuf_fragment>
+}`;
 
 /**
  * Converts a WGS84 geodetic point (lat deg, lon deg, ellipsoidal height m)
@@ -231,7 +514,7 @@ export function cesiumCameraToLocalThree(
 
 // ============================================================================
 // Geometry Helpers & Bounds Computation
-// (Note: SparkJS renders splats at full resolution; `downsampleGaussianSplatGeometry`
+// (Note: SparkJS renders splats natively with LoD; `downsampleGaussianSplatGeometry`
 //  is retained as an exported utility for offline tools and test compatibility.)
 // ============================================================================
 
@@ -435,20 +718,6 @@ export function computeObjectBounds(object: THREE.Object3D): {
   return { box, center, size };
 }
 
-function detectSoftwareWebGL(): boolean {
-  try {
-    const probe = document.createElement('canvas');
-    const gl = probe.getContext('webgl2') || probe.getContext('webgl');
-    if (!gl) return true;
-    const ext = gl.getExtension('WEBGL_debug_renderer_info');
-    if (!ext) return false;
-    const rendererStr = String(gl.getParameter(ext.UNMASKED_RENDERER_WEBGL) || '');
-    return /swiftshader|llvmpipe|software|mesa offscreen|basic render/i.test(rendererStr);
-  } catch {
-    return false;
-  }
-}
-
 function extractCesiumCameraPose(
   viewer: any,
   overrideAspect?: number
@@ -519,16 +788,127 @@ function readSplatMeshCount(splatMesh: SplatMesh): number {
   return 0;
 }
 
-function computeLocalSplatBounds(splatMesh: SplatMesh): THREE.Box3 {
+function computeLocalSplatBounds(splatMesh: SplatMesh): { box: THREE.Box3; isFallback: boolean } {
   try {
     const rawBox = splatMesh.getBoundingBox(true);
     if (isFiniteBox(rawBox)) {
-      return rawBox.clone();
+      return { box: rawBox.clone(), isFallback: false };
     }
   } catch {
-    // Fall back to unit bounding box if splat centers are degenerate
+    // Fall back to unit bounding box if splat centers are empty/streaming
   }
-  return new THREE.Box3(new THREE.Vector3(-1, 0, -1), new THREE.Vector3(1, 2, 1));
+  return {
+    box: new THREE.Box3(new THREE.Vector3(-1, 0, -1), new THREE.Vector3(1, 2, 1)),
+    isFallback: true,
+  };
+}
+
+// ============================================================================
+// WebGL2 State Snapshot & Restore for Shared Cesium Context Isolation
+// ============================================================================
+
+interface SavedWebGL2State {
+  framebuffer: WebGLFramebuffer | null;
+  readFramebuffer: WebGLFramebuffer | null;
+  vao: WebGLVertexArrayObject | null;
+  program: WebGLProgram | null;
+  arrayBuffer: WebGLBuffer | null;
+  viewport: Int32Array;
+  scissorTest: boolean;
+  scissorBox: Int32Array;
+  blend: boolean;
+  blendSrcRgb: number;
+  blendDstRgb: number;
+  blendSrcAlpha: number;
+  blendDstAlpha: number;
+  blendEqRgb: number;
+  blendEqAlpha: number;
+  depthTest: boolean;
+  depthFunc: number;
+  depthMask: boolean;
+  stencilTest: boolean;
+  colorMask: boolean[];
+  cullFace: boolean;
+  cullFaceMode: number;
+  frontFace: number;
+  activeTexture: number;
+  unpackFlipY: boolean;
+  unpackPremultiplyAlpha: boolean;
+  unpackAlignment: number;
+}
+
+function captureWebGL2State(gl: WebGL2RenderingContext): SavedWebGL2State {
+  return {
+    framebuffer: gl.getParameter(gl.FRAMEBUFFER_BINDING),
+    readFramebuffer: gl.getParameter(gl.READ_FRAMEBUFFER_BINDING),
+    vao: gl.getParameter(gl.VERTEX_ARRAY_BINDING),
+    program: gl.getParameter(gl.CURRENT_PROGRAM),
+    arrayBuffer: gl.getParameter(gl.ARRAY_BUFFER_BINDING),
+    viewport: gl.getParameter(gl.VIEWPORT),
+    scissorTest: gl.isEnabled(gl.SCISSOR_TEST),
+    scissorBox: gl.getParameter(gl.SCISSOR_BOX),
+    blend: gl.isEnabled(gl.BLEND),
+    blendSrcRgb: gl.getParameter(gl.BLEND_SRC_RGB),
+    blendDstRgb: gl.getParameter(gl.BLEND_DST_RGB),
+    blendSrcAlpha: gl.getParameter(gl.BLEND_SRC_ALPHA),
+    blendDstAlpha: gl.getParameter(gl.BLEND_DST_ALPHA),
+    blendEqRgb: gl.getParameter(gl.BLEND_EQUATION_RGB),
+    blendEqAlpha: gl.getParameter(gl.BLEND_EQUATION_ALPHA),
+    depthTest: gl.isEnabled(gl.DEPTH_TEST),
+    depthFunc: gl.getParameter(gl.DEPTH_FUNC),
+    depthMask: gl.getParameter(gl.DEPTH_WRITEMASK),
+    stencilTest: gl.isEnabled(gl.STENCIL_TEST),
+    colorMask: gl.getParameter(gl.COLOR_WRITEMASK),
+    cullFace: gl.isEnabled(gl.CULL_FACE),
+    cullFaceMode: gl.getParameter(gl.CULL_FACE_MODE),
+    frontFace: gl.getParameter(gl.FRONT_FACE),
+    activeTexture: gl.getParameter(gl.ACTIVE_TEXTURE),
+    unpackFlipY: gl.getParameter(gl.UNPACK_FLIP_Y_WEBGL),
+    unpackPremultiplyAlpha: gl.getParameter(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL),
+    unpackAlignment: gl.getParameter(gl.UNPACK_ALIGNMENT),
+  };
+}
+
+function restoreWebGL2State(gl: WebGL2RenderingContext, s: SavedWebGL2State, cesiumContext?: any): void {
+  gl.bindVertexArray(s.vao);
+  gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, s.framebuffer);
+  gl.bindFramebuffer(gl.READ_FRAMEBUFFER, s.readFramebuffer);
+  gl.useProgram(s.program);
+  gl.bindBuffer(gl.ARRAY_BUFFER, s.arrayBuffer);
+
+  gl.viewport(s.viewport[0], s.viewport[1], s.viewport[2], s.viewport[3]);
+  if (s.scissorTest) gl.enable(gl.SCISSOR_TEST);
+  else gl.disable(gl.SCISSOR_TEST);
+  gl.scissor(s.scissorBox[0], s.scissorBox[1], s.scissorBox[2], s.scissorBox[3]);
+
+  if (s.blend) gl.enable(gl.BLEND);
+  else gl.disable(gl.BLEND);
+  gl.blendFuncSeparate(s.blendSrcRgb, s.blendDstRgb, s.blendSrcAlpha, s.blendDstAlpha);
+  gl.blendEquationSeparate(s.blendEqRgb, s.blendEqAlpha);
+
+  if (s.depthTest) gl.enable(gl.DEPTH_TEST);
+  else gl.disable(gl.DEPTH_TEST);
+  gl.depthFunc(s.depthFunc);
+  gl.depthMask(s.depthMask);
+
+  if (s.stencilTest) gl.enable(gl.STENCIL_TEST);
+  else gl.disable(gl.STENCIL_TEST);
+
+  gl.colorMask(s.colorMask[0], s.colorMask[1], s.colorMask[2], s.colorMask[3]);
+
+  if (s.cullFace) gl.enable(gl.CULL_FACE);
+  else gl.disable(gl.CULL_FACE);
+  gl.cullFace(s.cullFaceMode);
+  gl.frontFace(s.frontFace);
+
+  gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, s.unpackFlipY);
+  gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, s.unpackPremultiplyAlpha);
+  gl.pixelStorei(gl.UNPACK_ALIGNMENT, s.unpackAlignment);
+  gl.activeTexture(s.activeTexture);
+
+  if (cesiumContext && typeof cesiumContext === 'object') {
+    cesiumContext._currentFramebuffer = undefined;
+  }
 }
 
 interface CachedSurveySplat {
@@ -539,6 +919,8 @@ interface CachedSurveySplat {
   holder: THREE.Group;
   splat: SplatMesh;
   localBounds: THREE.Box3;
+  boundsResolvedFromSplats: boolean;
+  isPaged: boolean;
   splatCount: number;
   originalSplatCount: number;
   wasDownsampled: boolean;
@@ -547,24 +929,40 @@ interface CachedSurveySplat {
 }
 
 // ============================================================================
-// SparkJS Splat Overlay Manager
+// Shared-WebGL2 Cesium-Depth SparkJS Splat Overlay Manager
 // ============================================================================
 
 export function createSplatOverlayManager(
-  containerEl: HTMLElement,
-  options?: { onLog?: (message: string, level?: LogLevel) => void }
+  _containerEl: HTMLElement,
+  options?: { viewer?: any; onLog?: (message: string, level?: LogLevel) => void }
 ): SplatOverlayManager {
   const log = (msg: string, level: LogLevel = 'info') => {
     options?.onLog?.(msg, level);
   };
 
-  let canvas: HTMLCanvasElement | null = null;
+  let boundViewer: any = options?.viewer ?? null;
+  let cesiumCanvas: HTMLCanvasElement | null = null;
+  let sharedGl: WebGL2RenderingContext | null = null;
   let renderer: THREE.WebGLRenderer | null = null;
   let sparkRenderer: SparkRenderer | null = null;
   let rendererReady = false;
   let rendererInitPromise: Promise<SplatOverlayBackend> | null = null;
   let activeBackend: SplatOverlayBackend | 'uninitialized' = 'uninitialized';
-  let isSoftwareGl = false;
+  let lastDepthOcclusionActive = false;
+  let lastRenderedCesiumFrame = -1;
+
+  // Persistent ExternalTexture wrapper pointing directly at Cesium's resolved depth WebGLTexture
+  const cesiumDepthExternalTex = new THREE.ExternalTexture(null);
+  const cesiumDepthUniforms = {
+    uCesiumDepthTex: { value: cesiumDepthExternalTex },
+    uCesiumDepthEnabled: { value: 0.0 },
+    uCesiumDepthIsPacked: { value: 1.0 },
+    uCesiumUseLogDepth: { value: 1.0 },
+    uCesiumNear: { value: 0.1 },
+    uCesiumFar: { value: 1e7 },
+    uCesiumLog2FarDepthFromNearPlusOne: { value: Math.log2(1e7 + 1) },
+    uCesiumDepthSize: { value: new THREE.Vector2(1, 1) },
+  };
 
   const scene = new THREE.Scene();
   const camera = new THREE.PerspectiveCamera(53.13, 16 / 9, 0.1, 1e7);
@@ -572,9 +970,6 @@ export function createSplatOverlayManager(
 
   const entries = new Map<string, CachedSurveySplat>();
   let activeSurveyId: string | null = null;
-  let lastViewportWidth = 0;
-  let lastViewportHeight = 0;
-  let lastPixelRatio = 0;
 
   // Reusable math scratch objects (zero per-frame allocations)
   const tmpMat4 = new THREE.Matrix4();
@@ -586,24 +981,25 @@ export function createSplatOverlayManager(
   const tmpCenter = new THREE.Vector3();
   const tmpCorner = new THREE.Vector3();
 
-  function ensureCanvas(): HTMLCanvasElement {
-    if (canvas) return canvas;
-    const c = document.createElement('canvas');
-    c.id = 'splat-overlay-canvas';
-    c.setAttribute('aria-hidden', 'true');
-    c.style.position = 'absolute';
-    c.style.inset = '0';
-    c.style.width = '100%';
-    c.style.height = '100%';
-    c.style.pointerEvents = 'none';
-    c.style.zIndex = '2';
-    c.style.background = 'transparent';
-    containerEl.appendChild(c);
-    canvas = c;
-    return c;
+  function resolveCesiumContext(viewerOverride?: any): {
+    viewer: any;
+    canvas: HTMLCanvasElement;
+    gl: WebGL2RenderingContext;
+  } {
+    const v = viewerOverride ?? boundViewer;
+    const c = v?.scene?.canvas as HTMLCanvasElement | undefined;
+    const gl = v?.scene?.context?._gl as WebGL2RenderingContext | undefined;
+    if (!v || !c || !gl) {
+      throw new Error('Cesium WebGL2 context is not initialized yet.');
+    }
+    if (typeof WebGL2RenderingContext !== 'undefined' && !(gl instanceof WebGL2RenderingContext)) {
+      throw new Error('Cesium is not running on WebGL2; SparkJS shared-context rendering requires WebGL2.');
+    }
+    boundViewer = v;
+    return { viewer: v, canvas: c, gl };
   }
 
-  async function ensureRenderer(): Promise<SplatOverlayBackend> {
+  async function ensureRenderer(viewerOverride?: any): Promise<SplatOverlayBackend> {
     if (renderer && sparkRenderer && rendererReady && activeBackend !== 'uninitialized') {
       return activeBackend;
     }
@@ -612,43 +1008,56 @@ export function createSplatOverlayManager(
     }
 
     rendererInitPromise = Promise.resolve().then(() => {
-      const overlayCanvas = ensureCanvas();
-      isSoftwareGl = detectSoftwareWebGL();
+      const { viewer, canvas, gl } = resolveCesiumContext(viewerOverride);
+      cesiumCanvas = canvas;
+      sharedGl = gl;
 
-      // SparkJS explicitly recommends antialias: false on WebGLRenderer for performance
-      // and accurate Gaussian alpha accumulation; preserveDrawingBuffer enables crisp
-      // synchronous canvas compositing onto Cesium captures/snapshots.
-      const candidate = new THREE.WebGLRenderer({
-        canvas: overlayCanvas,
-        alpha: true,
-        antialias: false,
-        premultipliedAlpha: true,
-        preserveDrawingBuffer: true,
-        powerPreference: 'high-performance',
-      });
-      candidate.setClearColor(0x000000, 0);
-      candidate.outputColorSpace = THREE.SRGBColorSpace;
-      candidate.toneMapping = THREE.NoToneMapping;
+      const savedState = captureWebGL2State(gl);
+      try {
+        // Attach Three.js directly to Cesium's own WebGL2 context and canvas
+        // (no stacked overlay canvas; autoClear=false preserves Cesium's rendered frame).
+        const candidate = new THREE.WebGLRenderer({
+          canvas,
+          context: gl,
+          alpha: true,
+          antialias: false,
+          premultipliedAlpha: true,
+          preserveDrawingBuffer: true,
+        });
+        candidate.autoClear = false;
+        candidate.setPixelRatio(1);
+        candidate.outputColorSpace = THREE.SRGBColorSpace;
+        candidate.toneMapping = THREE.NoToneMapping;
 
-      const spark = new SparkRenderer({
-        renderer: candidate,
-        premultipliedAlpha: true,
-        autoUpdate: true,
-        preUpdate: true,
-        sortRadial: true,
-        preBlurAmount: 0.0,
-        blurAmount: 0.3,
-        enableLod: false,
-      });
-      scene.add(spark);
+        const spark = new SparkRenderer({
+          renderer: candidate,
+          premultipliedAlpha: true,
+          autoUpdate: true,
+          preUpdate: true,
+          sortRadial: true,
+          preBlurAmount: 0.0,
+          blurAmount: 0.3,
+          enableLod: true,
+          depthTest: false,
+          depthWrite: false,
+          fragmentShader: CESIUM_DEPTH_SPLAT_FRAGMENT_SHADER,
+          extraUniforms: cesiumDepthUniforms,
+          onDirty: () => {
+            boundViewer?.scene?.requestRender?.();
+          },
+        });
+        scene.add(spark);
 
-      renderer = candidate;
-      sparkRenderer = spark;
-      rendererReady = true;
-      activeBackend = 'spark-webgl2';
+        renderer = candidate;
+        sparkRenderer = spark;
+        rendererReady = true;
+        activeBackend = 'spark-cesium-webgl2';
+      } finally {
+        restoreWebGL2State(gl, savedState, viewer?.scene?.context);
+      }
 
       log(
-        `Splat overlay renderer initialized (SparkJS WebGL2 · full resolution${isSoftwareGl ? ' · software GL' : ''}).`,
+        'Splat overlay renderer initialized (SparkJS on shared Cesium WebGL2 context · depth occlusion + LoD enabled).',
         'ok'
       );
       return activeBackend;
@@ -708,28 +1117,10 @@ export function createSplatOverlayManager(
       entry.pivot.visible = id === activeSurveyId;
     }
     const hasVisible = Boolean(activeSurveyId && entries.has(activeSurveyId));
-    if (canvas) {
-      canvas.style.opacity = hasVisible ? '1' : '0';
-    }
     if (hasVisible) {
       sparkRenderer?.setDirty();
     } else {
       sparkRenderer?.clearSplats();
-    }
-  }
-
-  function syncRendererSize(targetCssW: number, targetCssH: number, dpr: number): void {
-    if (!renderer || !rendererReady) return;
-    const w = Math.max(1, Math.round(targetCssW));
-    const h = Math.max(1, Math.round(targetCssH));
-    const maxDpr = isSoftwareGl ? 1 : 2;
-    const clampedDpr = Math.max(1, Math.min(maxDpr, dpr));
-    if (w !== lastViewportWidth || h !== lastViewportHeight || clampedDpr !== lastPixelRatio) {
-      renderer.setPixelRatio(clampedDpr);
-      renderer.setSize(w, h, false);
-      lastViewportWidth = w;
-      lastViewportHeight = h;
-      lastPixelRatio = clampedDpr;
     }
   }
 
@@ -759,6 +1150,145 @@ export function createSplatOverlayManager(
     camera.updateProjectionMatrix();
     camera.updateMatrixWorld(true);
     return true;
+  }
+
+  function registerSplatMeshEntry(params: {
+    surveyId: string;
+    sourceKey: string;
+    format: OverlaySplatFormat;
+    splatMesh: SplatMesh;
+    splatCount: number;
+    isPaged: boolean;
+    placement: SplatPlacement;
+    backend: SplatOverlayBackend;
+  }): LoadedSplatResult {
+    const { surveyId, sourceKey, format, splatMesh, splatCount, isPaged, placement, backend } = params;
+
+    splatMesh.frustumCulled = false;
+    const { box: localBounds, isFallback } = computeLocalSplatBounds(splatMesh);
+    const localSize = localBounds.getSize(new THREE.Vector3());
+
+    const splatHolder = new THREE.Group();
+    splatHolder.add(splatMesh);
+
+    const pivot = new THREE.Group();
+    pivot.name = `survey-splat-${surveyId}`;
+    pivot.add(splatHolder);
+
+    // Replace any existing splat for this survey
+    const prev = entries.get(surveyId);
+    if (prev) {
+      disposeEntry(prev);
+      entries.delete(surveyId);
+    }
+
+    const entry: CachedSurveySplat = {
+      surveyId,
+      sourceKey,
+      format,
+      pivot,
+      holder: splatHolder,
+      splat: splatMesh,
+      localBounds,
+      boundsResolvedFromSplats: !isFallback,
+      isPaged,
+      splatCount,
+      originalSplatCount: splatCount,
+      wasDownsampled: false,
+      boundsSizeMeters: [
+        Number(localSize.x.toFixed(2)),
+        Number(localSize.y.toFixed(2)),
+        Number(localSize.z.toFixed(2)),
+      ],
+      placement: {
+        anchor: { ...placement.anchor },
+        verticalOffsetMeters: placement.verticalOffsetMeters || 0,
+        headingDeg: placement.headingDeg || 0,
+        scale: placement.scale > 0 ? placement.scale : 1,
+        offsetMeters: placement.offsetMeters || 0,
+        originMode: placement.originMode === 'enu-origin' ? 'enu-origin' : 'auto-ground',
+        upAxis: placement.upAxis === 'z-up' ? 'z-up' : 'y-up',
+      },
+    };
+
+    applyPivotTransform(entry);
+    scene.add(pivot);
+    entries.set(surveyId, entry);
+    activeSurveyId = surveyId;
+    syncVisibility();
+
+    return {
+      surveyId,
+      sourceKey,
+      format,
+      splatCount,
+      originalSplatCount: splatCount,
+      wasDownsampled: false,
+      boundsSizeMeters: entry.boundsSizeMeters,
+      anchor: { ...entry.placement.anchor },
+      backend,
+      isPaged,
+    };
+  }
+
+  async function installPagedRadSplatFromUrl(
+    surveyId: string,
+    url: string,
+    placement: SplatPlacement
+  ): Promise<LoadedSplatResult> {
+    const backend = await ensureRenderer();
+
+    // Pass URL directly with `paged: true` so SparkJS streams `.rad` chunks via
+    // HTTP Range requests on demand rather than downloading the entire archive first.
+    const splatMesh = new SplatMesh({
+      url,
+      fileType: SplatFileType.RAD,
+      paged: true,
+    });
+
+    let radSplatCount = 0;
+    try {
+      await splatMesh.initialized;
+      const radHeader = await splatMesh.paged?.getRadMeta();
+      radSplatCount =
+        typeof radHeader?.meta?.count === 'number' &&
+        Number.isFinite(radHeader.meta.count) &&
+        radHeader.meta.count > 0
+          ? radHeader.meta.count
+          : readSplatMeshCount(splatMesh);
+    } catch (initErr: any) {
+      try {
+        splatMesh.dispose();
+      } catch {
+        // ignore
+      }
+      throw new Error(
+        initErr?.message
+          ? `Failed to stream paged RAD splat: ${initErr.message}`
+          : 'Failed to stream paged RAD splat.'
+      );
+    }
+
+    if (radSplatCount <= 0) {
+      splatMesh.dispose();
+      throw new Error('RAD header reported 0 valid Gaussian splats.');
+    }
+
+    log(
+      `Streaming paged RAD splat (${radSplatCount.toLocaleString()} total splats · LoD enabled · ${backend.toUpperCase()}).`,
+      'ok'
+    );
+
+    return registerSplatMeshEntry({
+      surveyId,
+      sourceKey: url,
+      format: 'rad',
+      splatMesh,
+      splatCount: radSplatCount,
+      isPaged: true,
+      placement,
+      backend,
+    });
   }
 
   async function installParsedSplat(
@@ -804,72 +1334,20 @@ export function createSplatOverlayManager(
     }
 
     log(
-      `Loaded ${splatCount.toLocaleString()} Gaussian splats at full resolution (${format.toUpperCase()} · ${backend.toUpperCase()}).`,
+      `Loaded ${splatCount.toLocaleString()} Gaussian splats (${format.toUpperCase()} · ${backend.toUpperCase()}).`,
       'ok'
     );
 
-    splatMesh.frustumCulled = false;
-    const localBounds = computeLocalSplatBounds(splatMesh);
-    const localSize = localBounds.getSize(new THREE.Vector3());
-
-    const splatHolder = new THREE.Group();
-    splatHolder.add(splatMesh);
-
-    const pivot = new THREE.Group();
-    pivot.name = `survey-splat-${surveyId}`;
-    pivot.add(splatHolder);
-
-    // Replace any existing splat for this survey
-    const prev = entries.get(surveyId);
-    if (prev) {
-      disposeEntry(prev);
-      entries.delete(surveyId);
-    }
-
-    const entry: CachedSurveySplat = {
+    return registerSplatMeshEntry({
       surveyId,
       sourceKey,
       format,
-      pivot,
-      holder: splatHolder,
-      splat: splatMesh,
-      localBounds,
+      splatMesh,
       splatCount,
-      originalSplatCount: splatCount,
-      wasDownsampled: false,
-      boundsSizeMeters: [
-        Number(localSize.x.toFixed(2)),
-        Number(localSize.y.toFixed(2)),
-        Number(localSize.z.toFixed(2)),
-      ],
-      placement: {
-        anchor: { ...placement.anchor },
-        verticalOffsetMeters: placement.verticalOffsetMeters || 0,
-        headingDeg: placement.headingDeg || 0,
-        scale: placement.scale > 0 ? placement.scale : 1,
-        offsetMeters: placement.offsetMeters || 0,
-        originMode: placement.originMode === 'enu-origin' ? 'enu-origin' : 'auto-ground',
-        upAxis: placement.upAxis === 'z-up' ? 'z-up' : 'y-up',
-      },
-    };
-
-    applyPivotTransform(entry);
-    scene.add(pivot);
-    entries.set(surveyId, entry);
-    activeSurveyId = surveyId;
-    syncVisibility();
-
-    return {
-      surveyId,
-      sourceKey,
-      format,
-      splatCount,
-      originalSplatCount: splatCount,
-      wasDownsampled: false,
-      boundsSizeMeters: entry.boundsSizeMeters,
-      anchor: { ...entry.placement.anchor },
+      isPaged: false,
+      placement,
       backend,
-    };
+    });
   }
 
   async function loadSurveySplatFromUrl(
@@ -910,8 +1388,14 @@ export function createSplatOverlayManager(
         wasDownsampled: existing.wasDownsampled,
         boundsSizeMeters: existing.boundsSizeMeters,
         anchor: { ...existing.placement.anchor },
-        backend: activeBackend === 'uninitialized' ? 'spark-webgl2' : activeBackend,
+        backend: activeBackend === 'uninitialized' ? 'spark-cesium-webgl2' : activeBackend,
+        isPaged: existing.isPaged,
       };
+    }
+
+    // Stream `.rad` archives by URL with `paged: true` (HTTP Range requests, no full download)
+    if (format === 'rad') {
+      return installPagedRadSplatFromUrl(surveyId, trimmed, placement);
     }
 
     let response: Response;
@@ -950,11 +1434,7 @@ export function createSplatOverlayManager(
   function setActiveSurvey(surveyId: string | null): void {
     activeSurveyId = surveyId;
     syncVisibility();
-    if (!activeSurveyId || !entries.has(activeSurveyId)) {
-      if (renderer && rendererReady) {
-        renderer.clear();
-      }
-    }
+    boundViewer?.scene?.requestRender?.();
   }
 
   function hasCachedSplat(surveyId: string, sourceKey?: string): boolean {
@@ -991,6 +1471,7 @@ export function createSplatOverlayManager(
       entry.placement.upAxis = partial.upAxis;
     }
     applyPivotTransform(entry);
+    boundViewer?.scene?.requestRender?.();
   }
 
   function renameSurveyId(oldSurveyId: string, newSurveyId: string): void {
@@ -1015,64 +1496,110 @@ export function createSplatOverlayManager(
       entries.delete(surveyId);
     }
     syncVisibility();
-    if ((!activeSurveyId || !entries.has(activeSurveyId)) && renderer && rendererReady) {
-      renderer.clear();
-    }
+    boundViewer?.scene?.requestRender?.();
   }
 
   function renderFrame(viewer: any): void {
-    if (!renderer || !rendererReady) return;
+    if (viewer) boundViewer = viewer;
+    if (!renderer || !sparkRenderer || !rendererReady || !sharedGl) return;
     const entry = activeSurveyId ? entries.get(activeSurveyId) : undefined;
     if (!entry || !entry.pivot.visible) {
+      lastDepthOcclusionActive = false;
       return;
     }
-    const cesiumCanvas = viewer?.scene?.canvas as HTMLCanvasElement | undefined;
-    if (!cesiumCanvas) return;
 
-    const cssW = cesiumCanvas.clientWidth || cesiumCanvas.width;
-    const cssH = cesiumCanvas.clientHeight || cesiumCanvas.height;
-    if (cssW <= 0 || cssH <= 0) return;
+    const gl = sharedGl;
+    const drawW = gl.drawingBufferWidth;
+    const drawH = gl.drawingBufferHeight;
+    if (drawW <= 0 || drawH <= 0) return;
 
-    const dpr = cesiumCanvas.clientWidth > 0 ? cesiumCanvas.width / cesiumCanvas.clientWidth : 1;
-    syncRendererSize(cssW, cssH, dpr);
+    // For paged `.rad` streams, resolve real bounds once the initial root page arrives
+    if (entry.isPaged && !entry.boundsResolvedFromSplats && readSplatMeshCount(entry.splat) > 0) {
+      const resolved = computeLocalSplatBounds(entry.splat);
+      if (!resolved.isFallback) {
+        entry.localBounds.copy(resolved.box);
+        entry.boundsResolvedFromSplats = true;
+        const sz = entry.localBounds.getSize(new THREE.Vector3());
+        entry.boundsSizeMeters = [
+          Number(sz.x.toFixed(2)),
+          Number(sz.y.toFixed(2)),
+          Number(sz.z.toFixed(2)),
+        ];
+        applyPivotTransform(entry);
+      }
+    }
 
     if (!syncThreeCameraFromCesium(viewer, entry.placement.anchor)) return;
-    renderer.render(scene, camera);
+
+    // Bind Cesium's resolved terrain + 3D Tiles depth texture into Spark's fragment shader
+    const depthInfo = extractCesiumDepthInfo(viewer);
+    cesiumDepthExternalTex.sourceTexture = depthInfo.glTexture;
+    const hasCesiumDepth = depthInfo.glTexture !== null;
+    cesiumDepthUniforms.uCesiumDepthEnabled.value = hasCesiumDepth ? 1.0 : 0.0;
+    cesiumDepthUniforms.uCesiumDepthIsPacked.value = depthInfo.isPackedRgba ? 1.0 : 0.0;
+    cesiumDepthUniforms.uCesiumUseLogDepth.value = depthInfo.useLogDepth ? 1.0 : 0.0;
+    cesiumDepthUniforms.uCesiumNear.value = depthInfo.near;
+    cesiumDepthUniforms.uCesiumFar.value = depthInfo.far;
+    cesiumDepthUniforms.uCesiumLog2FarDepthFromNearPlusOne.value =
+      depthInfo.log2FarDepthFromNearPlusOne;
+    cesiumDepthUniforms.uCesiumDepthSize.value.set(depthInfo.width, depthInfo.height);
+    lastDepthOcclusionActive = hasCesiumDepth;
+
+    // Isolate WebGL2 state around Three.js/SparkJS so Cesium's cached state stays intact
+    const savedState = captureWebGL2State(gl);
+    try {
+      gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+      gl.bindVertexArray(null);
+      gl.disable(gl.SCISSOR_TEST);
+      renderer.resetState();
+      // Never call renderer.setSize() on Cesium's canvas (it clears canvas.width/height);
+      // update viewport directly to match Cesium's drawing buffer pixels.
+      renderer.setViewport(0, 0, drawW, drawH);
+      renderer.render(scene, camera);
+
+      const frameNum = viewer?.scene?.frameState?.frameNumber;
+      if (typeof frameNum === 'number') {
+        lastRenderedCesiumFrame = frameNum;
+      }
+    } finally {
+      // Unbind Three's VAO before restoring Cesium's state so instanced divisors don't leak
+      gl.bindVertexArray(null);
+      restoreWebGL2State(gl, savedState, viewer?.scene?.context);
+    }
   }
 
   function renderForCapture(
     viewer: any,
-    targetW: number,
-    targetH: number
+    _targetW: number,
+    _targetH: number
   ): HTMLCanvasElement | null {
-    if (!renderer || !rendererReady || !canvas) return null;
+    if (viewer) boundViewer = viewer;
+    if (!renderer || !rendererReady || !cesiumCanvas) return null;
     const entry = activeSurveyId ? entries.get(activeSurveyId) : undefined;
     if (!entry || !entry.pivot.visible || entry.splatCount <= 0) {
       return null;
     }
 
-    const w = Math.max(1, Math.round(targetW));
-    const h = Math.max(1, Math.round(targetH));
-    // Match exact pixel resolution with pixelRatio = 1 for crisp 1:1 compositing
-    syncRendererSize(w, h, 1);
-
-    if (!syncThreeCameraFromCesium(viewer, entry.placement.anchor, w / h)) {
-      return null;
+    // Avoid double-blending if `postRender` already drew the splat for this exact Cesium frame
+    const frameNum = viewer?.scene?.frameState?.frameNumber;
+    if (typeof frameNum !== 'number' || frameNum !== lastRenderedCesiumFrame) {
+      renderFrame(viewer);
     }
-    renderer.render(scene, camera);
-    return canvas;
+    return cesiumCanvas;
   }
 
   function getActiveSplatStats(): ActiveSplatStats {
     const entry = activeSurveyId ? entries.get(activeSurveyId) : undefined;
     const visible = Boolean(entry && entry.pivot.visible && entry.splatCount > 0 && rendererReady);
+    const activeCount = visible && entry ? Math.max(entry.splatCount, readSplatMeshCount(entry.splat)) : 0;
     return {
       hasVisibleSplat: visible,
-      splatCount: visible && entry ? entry.splatCount : 0,
+      splatCount: activeCount,
       originalSplatCount: visible && entry ? entry.originalSplatCount : 0,
       surveyId: activeSurveyId,
       sourceKey: entry?.sourceKey ?? null,
       backend: activeBackend,
+      depthOcclusionActive: visible && lastDepthOcclusionActive,
     };
   }
 
@@ -1081,6 +1608,8 @@ export function createSplatOverlayManager(
       disposeEntry(entry);
     }
     entries.clear();
+    cesiumDepthExternalTex.sourceTexture = null;
+    cesiumDepthExternalTex.dispose();
     if (sparkRenderer) {
       try {
         scene.remove(sparkRenderer);
@@ -1092,6 +1621,7 @@ export function createSplatOverlayManager(
     }
     if (renderer) {
       try {
+        // Dispose Three.js/SparkJS GPU resources without removing Cesium's canvas or losing its context
         renderer.dispose();
       } catch {
         // ignore
@@ -1100,14 +1630,13 @@ export function createSplatOverlayManager(
       rendererReady = false;
       activeBackend = 'uninitialized';
     }
-    if (canvas) {
-      canvas.remove();
-      canvas = null;
-    }
+    cesiumCanvas = null;
+    sharedGl = null;
+    boundViewer = null;
   }
 
   return {
-    getCanvas: () => canvas,
+    getCanvas: () => cesiumCanvas,
     loadSurveySplatFromUrl,
     loadSurveySplatFromFile,
     setActiveSurvey,

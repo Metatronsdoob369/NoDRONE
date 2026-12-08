@@ -12,13 +12,18 @@ import {
 } from '../surveyCatalog';
 import { createGaussianSplatGeometry } from 'three/examples/jsm/utils/GaussianSplatUtils.js';
 import {
+  CESIUM_DEPTH_SPLAT_FRAGMENT_SHADER,
   cesiumCameraToLocalThree,
+  computeCesiumEyeDepthMeters,
   computeObjectBounds,
+  computeThreeEyeDepthMeters,
   downsampleGaussianSplatGeometry,
+  extractCesiumDepthInfo,
   inferOverlaySplatFormat,
   isSupportedSplatFileName,
   localThreeEnuToWgs84,
   overlayFormatToSparkFileType,
+  unpackCesiumRgbaDepth,
   wgs84ToLocalThreeEnu,
 } from '../splatOverlay';
 import { cross3, dot3, enuBasisAtOrigin, norm3, sub3, wgs84ToEcef } from '../geodesy';
@@ -405,5 +410,116 @@ describe('Gaussian splat geometry attribute count and downsampling', () => {
     expect(size.z).toBeCloseTo(4, 4); // local Y [-1, 3] rotated into world Z
     expect(box.min.y).toBeCloseTo(-4, 4);
     expect(box.max.y).toBeCloseTo(4, 4);
+  });
+});
+
+describe('Cesium depth occlusion math and depth texture extraction', () => {
+  // Exact JS replica of Cesium's GLSL `czm_packDepth`
+  function packCesiumDepth(depth: number): [number, number, number, number] {
+    const fract = (v: number) => v - Math.floor(v);
+    let r = fract(depth * 1.0);
+    let g = fract(depth * 255.0);
+    let b = fract(depth * 65025.0);
+    const a = fract(depth * 16581375.0);
+    r -= g / 255.0;
+    g -= b / 255.0;
+    b -= a / 255.0;
+    return [r, g, b, a];
+  }
+
+  it('recovers exact metric eye depth from Cesium logarithmic depth buffer and packed RGBA8', () => {
+    const near = 0.1;
+    const far = 1e7;
+    const log2Span = Math.log2(far - near + 1.0);
+
+    for (const trueDistMeters of [2.5, 45.0, 250.0, 1850.0, 25000.0]) {
+      const logZ = Math.log2(trueDistMeters - near + 1.0) / log2Span;
+      const [r, g, b, a] = packCesiumDepth(logZ);
+      const unpacked = unpackCesiumRgbaDepth(r, g, b, a);
+      const recovered = computeCesiumEyeDepthMeters(unpacked, near, far, true, log2Span, true);
+      expect(Math.abs(recovered - trueDistMeters)).toBeLessThan(0.01);
+    }
+
+    // Packed sky (depth=1.0 -> fract=0.0) and raw sky (1.0) both resolve to Infinity (never occlude splats)
+    const [sr, sg, sb, sa] = packCesiumDepth(1.0);
+    expect(computeCesiumEyeDepthMeters(unpackCesiumRgbaDepth(sr, sg, sb, sa), near, far, true, log2Span, true)).toBe(
+      Number.POSITIVE_INFINITY
+    );
+    expect(computeCesiumEyeDepthMeters(1.0, near, far, true, log2Span, false)).toBe(
+      Number.POSITIVE_INFINITY
+    );
+  });
+
+  it('recovers exact metric eye depth in standard (non-log) perspective depth mode', () => {
+    const near = 0.5;
+    const far = 50000;
+    const trueDist = 120.0;
+    // Standard OpenGL perspective depth in [0, 1]
+    const depth01 = (far * (trueDist - near)) / (trueDist * (far - near));
+    const ndcZ = depth01 * 2 - 1;
+
+    const cesiumMeters = computeCesiumEyeDepthMeters(depth01, near, far, false, undefined, false);
+    const threeMeters = computeThreeEyeDepthMeters(ndcZ, near, far);
+    expect(cesiumMeters).toBeCloseTo(trueDist, 4);
+    expect(threeMeters).toBeCloseTo(trueDist, 4);
+  });
+
+  it('extracts packed globeDepthTexture first and falls back to raw depthStencilTexture', () => {
+    const fakeDefaultTex = { _texture: { tag: 'default' } };
+    const fakeGlobeTex = { _texture: { tag: 'globe-packed' }, width: 1920, height: 1080 };
+    const fakeRawDepthTex = { _texture: { tag: 'raw-depth' }, width: 1920, height: 1080 };
+
+    const viewerWithGlobeDepth = {
+      camera: { frustum: { near: 0.1, far: 1e7 } },
+      scene: {
+        logarithmicDepthBuffer: true,
+        frameState: { useLogDepth: true },
+        context: {
+          defaultTexture: fakeDefaultTex,
+          uniformState: {
+            globeDepthTexture: fakeGlobeTex,
+            currentFrustum: { x: 0.25, y: 5e6 },
+            log2FarDepthFromNearPlusOne: Math.log2(5e6 - 0.25 + 1),
+          },
+        },
+        _view: {
+          globeDepth: { depthStencilTexture: fakeRawDepthTex },
+        },
+      },
+    };
+
+    const primary = extractCesiumDepthInfo(viewerWithGlobeDepth);
+    expect(primary.glTexture).toBe(fakeGlobeTex._texture);
+    expect(primary.isPackedRgba).toBe(true);
+    expect(primary.useLogDepth).toBe(true);
+    expect(primary.near).toBe(0.25);
+    expect(primary.far).toBe(5e6);
+    expect(primary.width).toBe(1920);
+    expect(primary.height).toBe(1080);
+
+    // When globeDepthTexture is the default placeholder texture, fall back to raw depthStencilTexture
+    const viewerFallback = {
+      ...viewerWithGlobeDepth,
+      scene: {
+        ...viewerWithGlobeDepth.scene,
+        context: {
+          defaultTexture: fakeDefaultTex,
+          uniformState: {
+            ...viewerWithGlobeDepth.scene.context.uniformState,
+            globeDepthTexture: fakeDefaultTex,
+          },
+        },
+      },
+    };
+    const fallback = extractCesiumDepthInfo(viewerFallback);
+    expect(fallback.glTexture).toBe(fakeRawDepthTex._texture);
+    expect(fallback.isPackedRgba).toBe(false);
+  });
+
+  it('includes Cesium depth sampler and discard test in the SparkJS fragment shader', () => {
+    expect(CESIUM_DEPTH_SPLAT_FRAGMENT_SHADER).toContain('uniform sampler2D uCesiumDepthTex;');
+    expect(CESIUM_DEPTH_SPLAT_FRAGMENT_SHADER).toContain('uCesiumUseLogDepth');
+    expect(CESIUM_DEPTH_SPLAT_FRAGMENT_SHADER).toContain('1.0 / max(1e-7, gl_FragCoord.w)');
+    expect(CESIUM_DEPTH_SPLAT_FRAGMENT_SHADER).toContain('if (splatEyeDepth > cesiumEyeDepth)');
   });
 });
