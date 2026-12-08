@@ -63,9 +63,11 @@ export function normalizeSurveyStatus(value: unknown): SurveyStatus {
 export function inferSplatFormatFromUrl(url: string): string {
   const clean = url.split(/[?#]/)[0].toLowerCase();
   if (clean.endsWith('.spz')) return 'spz';
+  if (clean.endsWith('.sog')) return 'sog';
   if (clean.endsWith('.ksplat')) return 'ksplat';
   if (clean.endsWith('.splat')) return 'splat';
   if (clean.endsWith('.ply')) return 'ply';
+  if (clean.endsWith('.rad')) return 'rad';
   return 'url';
 }
 

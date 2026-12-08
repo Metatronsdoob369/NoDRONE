@@ -1,7 +1,10 @@
 import { describe, expect, it } from 'vitest';
+import * as THREE from 'three';
+import { SplatFileType } from '@sparkjsdev/spark';
 import {
   applySurveySplatRef,
   createDefaultSurveyRecord,
+  inferSplatFormatFromUrl,
   markSurveySplatLoadError,
   markSurveySplatLoaded,
   normalizeSiteManifest,
@@ -10,10 +13,12 @@ import {
 import { createGaussianSplatGeometry } from 'three/examples/jsm/utils/GaussianSplatUtils.js';
 import {
   cesiumCameraToLocalThree,
+  computeObjectBounds,
   downsampleGaussianSplatGeometry,
   inferOverlaySplatFormat,
   isSupportedSplatFileName,
   localThreeEnuToWgs84,
+  overlayFormatToSparkFileType,
   wgs84ToLocalThreeEnu,
 } from '../splatOverlay';
 import { cross3, dot3, enuBasisAtOrigin, norm3, sub3, wgs84ToEcef } from '../geodesy';
@@ -242,13 +247,28 @@ describe('Honest splat status rules', () => {
     expect(planned.assets.splat?.lastError).toBeNull();
   });
 
-  it('recognizes supported splat file extensions including query strings', () => {
+  it('recognizes supported splat file extensions including .sog, .rad, and query strings', () => {
     expect(isSupportedSplatFileName('https://cdn.example.com/scene.spz?token=abc')).toBe(true);
+    expect(isSupportedSplatFileName('https://cdn.example.com/lichtfeld.sog?v=2')).toBe(true);
     expect(isSupportedSplatFileName('scan.PLY')).toBe(true);
     expect(isSupportedSplatFileName('model.splat')).toBe(true);
     expect(isSupportedSplatFileName('export.ksplat#v2')).toBe(true);
+    expect(isSupportedSplatFileName('lod_scene.rad')).toBe(true);
     expect(inferOverlaySplatFormat('https://cdn.example.com/a.ksplat?x=1')).toBe('ksplat');
+    expect(inferOverlaySplatFormat('https://cdn.example.com/a.sog?x=1')).toBe('sog');
+    expect(inferOverlaySplatFormat('scene.rad')).toBe('rad');
+    expect(inferSplatFormatFromUrl('https://cdn.example.com/a.sog?x=1')).toBe('sog');
+    expect(inferSplatFormatFromUrl('https://cdn.example.com/a.rad')).toBe('rad');
     expect(isSupportedSplatFileName('https://cdn.example.com/mesh.glb')).toBe(false);
+  });
+
+  it('maps every overlay splat format to the matching SparkJS SplatFileType', () => {
+    expect(overlayFormatToSparkFileType('spz')).toBe(SplatFileType.SPZ);
+    expect(overlayFormatToSparkFileType('sog')).toBe(SplatFileType.PCSOGSZIP);
+    expect(overlayFormatToSparkFileType('ply')).toBe(SplatFileType.PLY);
+    expect(overlayFormatToSparkFileType('splat')).toBe(SplatFileType.SPLAT);
+    expect(overlayFormatToSparkFileType('ksplat')).toBe(SplatFileType.KSPLAT);
+    expect(overlayFormatToSparkFileType('rad')).toBe(SplatFileType.RAD);
   });
 });
 
@@ -366,5 +386,24 @@ describe('Gaussian splat geometry attribute count and downsampling', () => {
     expect(result.finalCount).toBe(3);
     expect(result.wasDownsampled).toBe(false);
     expect(result.geometry.getAttribute('position')?.count).toBe(3);
+  });
+
+  it('computes transformed world bounds for SparkJS SplatMesh-like objects via getBoundingBox', () => {
+    const holder = new THREE.Group();
+    const fakeSplatMesh = new THREE.Object3D() as THREE.Object3D & {
+      getBoundingBox: (centersOnly?: boolean) => THREE.Box3;
+    };
+    fakeSplatMesh.getBoundingBox = () =>
+      new THREE.Box3(new THREE.Vector3(-2, -1, -4), new THREE.Vector3(2, 3, 4));
+    // Simulate Z-up to Y-up (-90 deg around X) rotation
+    fakeSplatMesh.rotation.set(-Math.PI * 0.5, 0, 0);
+    holder.add(fakeSplatMesh);
+
+    const { box, size } = computeObjectBounds(holder);
+    expect(size.x).toBeCloseTo(4, 4);
+    expect(size.y).toBeCloseTo(8, 4); // local Z [-4, 4] rotated into world Y
+    expect(size.z).toBeCloseTo(4, 4); // local Y [-1, 3] rotated into world Z
+    expect(box.min.y).toBeCloseTo(-4, 4);
+    expect(box.max.y).toBeCloseTo(4, 4);
   });
 });

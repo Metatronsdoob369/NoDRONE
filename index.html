@@ -26,7 +26,7 @@
   <div id="splat-drop-overlay" class="hidden fixed inset-0 z-50 pointer-events-none flex items-center justify-center bg-black/55 backdrop-blur-xs">
     <div class="glass-panel border border-[#d4af63]/75 rounded-xl px-6 py-4 text-center space-y-1 shadow-2xl">
       <div class="text-xs font-mono uppercase tracking-[0.14em] text-[#e7cb88]">Attach Splat to Active Survey</div>
-      <div class="text-xs text-slate-200">Drop <span class="font-mono text-[#f6e6be]">.spz · .ply · .splat · .ksplat</span> onto the globe</div>
+      <div class="text-xs text-slate-200">Drop <span class="font-mono text-[#f6e6be]">.spz · .sog · .ply · .splat · .ksplat</span> onto the globe</div>
     </div>
   </div>
 
@@ -808,7 +808,7 @@
           </div>
           <div class="flex items-end gap-1.5">
             <div class="flex-1 min-w-0">
-              <label for="input-new-survey-splat" class="text-[9px] font-mono uppercase tracking-[0.1em] text-slate-400 block mb-0.5">Splat Reference (Optional Ion Asset ID or .spz/.ply/.splat/.ksplat URL)</label>
+              <label for="input-new-survey-splat" class="text-[9px] font-mono uppercase tracking-[0.1em] text-slate-400 block mb-0.5">Splat Reference (Optional Ion Asset ID or .spz/.sog/.ply/.splat/.ksplat URL)</label>
               <input id="input-new-survey-splat" type="text" placeholder="e.g. 4547222 or https://.../scene.spz" class="w-full glass-input rounded-md px-2 py-1 text-xs font-mono text-slate-100 placeholder-slate-500 focus:outline-none" />
             </div>
             <button id="btn-create-survey" type="button" class="chrono-pusher chrono-pusher-gold px-3 py-1.5 rounded-md text-xs font-semibold cursor-pointer whitespace-nowrap">Create</button>
@@ -836,7 +836,7 @@
           </div>
           <div class="sm:col-span-3">
             <label for="input-active-survey-splat" class="text-[9px] font-mono uppercase tracking-[0.1em] text-slate-400 block mb-0.5">Splat ID / URL</label>
-            <input id="input-active-survey-splat" type="text" placeholder="Ion ID or .spz/.ply URL" class="w-full glass-input rounded-md px-2 py-1 text-[11px] font-mono text-slate-100 placeholder-slate-500 focus:outline-none" />
+            <input id="input-active-survey-splat" type="text" placeholder="Ion ID or .spz/.sog/.ply URL" class="w-full glass-input rounded-md px-2 py-1 text-[11px] font-mono text-slate-100 placeholder-slate-500 focus:outline-none" />
           </div>
         </div>
 
@@ -882,7 +882,7 @@
         </div>
 
         <div class="text-[9px] font-mono text-slate-400/80">
-          Tip: Paste an Ion Asset ID, a <span class="text-slate-300">.spz / .ply / .splat / .ksplat</span> URL, or drag-and-drop a splat file onto the globe.
+          Tip: Paste an Ion Asset ID, a <span class="text-slate-300">.spz / .sog / .ply / .splat / .ksplat</span> URL, or drag-and-drop a splat file onto the globe.
         </div>
 
         <!-- Before/After Compare Hook Banner (shown when a comparison epoch is armed) -->

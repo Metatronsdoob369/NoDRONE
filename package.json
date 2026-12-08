@@ -15,6 +15,7 @@
     "@google/genai": "^3.6.1",
     "@googlemaps/js-api-loader": "1.16.10",
     "@modelcontextprotocol/sdk": "1.25.2",
+    "@sparkjsdev/spark": "^2.4.0",
     "@tailwindcss/vite": "^4.3.5",
     "@types/ws": "^8.18.2",
     "highlight.js": "11.11.1",

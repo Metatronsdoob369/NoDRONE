@@ -1,20 +1,17 @@
 /**
- * Transparent Three.js WebGPU / WebGL2 Gaussian Splat Overlay for NoDRONE.
+ * Transparent Three.js WebGL2 + SparkJS Gaussian Splat Overlay for NoDRONE.
  *
  * - Stacked directly on top of `#cesium-container` (`pointer-events: none`)
  * - Tracks Cesium's camera every frame in a local East-North-Up (ENU) frame
  *   centered on the active survey's Geo-Box / splat anchor to avoid float jitter
- * - Ports ONLY splat loaders (SPZ / SPLAT / KSPLAT / PLY), downsampling, and
- *   bounds computation from -splatthat (services/assetLoaderService.ts)
+ * - Renders `.spz`, `.sog`, `.ply` (standard & compressed), `.splat`, `.ksplat`,
+ *   and `.rad` via `@sparkjsdev/spark` at full native resolution with zero
+ *   destructive downsampling or covariance inflation.
  */
 
-import * as THREE from 'three/webgpu';
-import { GaussianSplat } from 'three/examples/jsm/objects/GaussianSplat.js';
+import * as THREE from 'three';
+import { SparkRenderer, SplatFileType, SplatMesh } from '@sparkjsdev/spark';
 import { createGaussianSplatGeometry } from 'three/examples/jsm/utils/GaussianSplatUtils.js';
-import { SPZLoader } from 'three/examples/jsm/loaders/SPZLoader.js';
-import { SPLATLoader } from 'three/examples/jsm/loaders/SPLATLoader.js';
-import { KSPLATLoader } from 'three/examples/jsm/loaders/KSPLATLoader.js';
-import { GaussianSplatPLYLoader } from 'three/examples/jsm/loaders/GaussianSplatPLYLoader.js';
 import {
   degToRad,
   dot3,
@@ -28,7 +25,9 @@ import {
 } from './geodesy';
 import type { LogLevel, SplatOriginMode, SplatUpAxis, SurveySplatAnchor } from './types';
 
-export type OverlaySplatFormat = 'spz' | 'splat' | 'ksplat' | 'ply';
+export type OverlaySplatFormat = 'spz' | 'sog' | 'ply' | 'splat' | 'ksplat' | 'rad';
+
+export type SplatOverlayBackend = 'spark-webgl2' | 'webgpu' | 'webgl2';
 
 export interface CesiumCameraPose {
   positionWC: Vec3;
@@ -71,7 +70,7 @@ export interface LoadedSplatResult {
   wasDownsampled: boolean;
   boundsSizeMeters: Vec3;
   anchor: SurveySplatAnchor;
-  backend: 'webgpu' | 'webgl2';
+  backend: SplatOverlayBackend;
 }
 
 export interface ActiveSplatStats {
@@ -80,7 +79,7 @@ export interface ActiveSplatStats {
   originalSplatCount: number;
   surveyId: string | null;
   sourceKey: string | null;
-  backend: 'webgpu' | 'webgl2' | 'uninitialized';
+  backend: SplatOverlayBackend | 'uninitialized';
 }
 
 export interface SplatOverlayManager {
@@ -107,7 +106,7 @@ export interface SplatOverlayManager {
 }
 
 // ============================================================================
-// Pure ENU Anchor & Camera Synchronization Math (Node/Vitest safe, zero DOM)
+// Pure ENU Anchor, Format Detection & Camera Sync Math (Node/Vitest safe)
 // ============================================================================
 
 /**
@@ -116,14 +115,36 @@ export interface SplatOverlayManager {
 export function inferOverlaySplatFormat(nameOrUrl: string): OverlaySplatFormat | null {
   const clean = String(nameOrUrl || '').trim().split(/[?#]/)[0].toLowerCase();
   if (clean.endsWith('.spz')) return 'spz';
+  if (clean.endsWith('.sog')) return 'sog';
   if (clean.endsWith('.ksplat')) return 'ksplat';
   if (clean.endsWith('.splat')) return 'splat';
   if (clean.endsWith('.ply')) return 'ply';
+  if (clean.endsWith('.rad')) return 'rad';
   return null;
 }
 
 export function isSupportedSplatFileName(nameOrUrl: string): boolean {
   return inferOverlaySplatFormat(nameOrUrl) !== null;
+}
+
+/**
+ * Maps NoDRONE's normalized splat format string to SparkJS's `SplatFileType`.
+ */
+export function overlayFormatToSparkFileType(format: OverlaySplatFormat): SplatFileType {
+  switch (format) {
+    case 'spz':
+      return SplatFileType.SPZ;
+    case 'sog':
+      return SplatFileType.PCSOGSZIP;
+    case 'ply':
+      return SplatFileType.PLY;
+    case 'splat':
+      return SplatFileType.SPLAT;
+    case 'ksplat':
+      return SplatFileType.KSPLAT;
+    case 'rad':
+      return SplatFileType.RAD;
+  }
 }
 
 /**
@@ -209,12 +230,10 @@ export function cesiumCameraToLocalThree(
 }
 
 // ============================================================================
-// Ported from -splatthat (services/assetLoaderService.ts):
-// Downsampling, Bounds Computation & Splat Geometry Loaders
+// Geometry Helpers & Bounds Computation
+// (Note: SparkJS renders splats at full resolution; `downsampleGaussianSplatGeometry`
+//  is retained as an exported utility for offline tools and test compatibility.)
 // ============================================================================
-
-const DEFAULT_GPU_SPLAT_BUDGET = 250_000;
-const SOFTWARE_GL_SPLAT_BUDGET = 120_000;
 
 export function downsampleGaussianSplatGeometry(
   srcGeo: THREE.BufferGeometry,
@@ -245,7 +264,6 @@ export function downsampleGaussianSplatGeometry(
 
   const targetCount = maxSplats;
   const stride = originalCount / targetCount;
-  // Slightly enlarge surviving gaussians so surfaces stay cohesive after downsampling
   const varianceScale = Math.min(2.25, Math.pow(originalCount / targetCount, 0.45));
 
   const srcCenters = centerAttr.array as Float32Array;
@@ -323,9 +341,42 @@ export function downsampleGaussianSplatGeometry(
   };
 }
 
+function isFiniteBox(box: THREE.Box3 | null | undefined): boolean {
+  if (!box || box.isEmpty()) return false;
+  const { min, max } = box;
+  return (
+    Number.isFinite(min.x) &&
+    Number.isFinite(min.y) &&
+    Number.isFinite(min.z) &&
+    Number.isFinite(max.x) &&
+    Number.isFinite(max.y) &&
+    Number.isFinite(max.z)
+  );
+}
+
+function expandBoxByTransformedBox(
+  target: THREE.Box3,
+  localBox: THREE.Box3,
+  matrix: THREE.Matrix4,
+  cornerScratch: THREE.Vector3
+): void {
+  const { min, max } = localBox;
+  const xs = [min.x, max.x];
+  const ys = [min.y, max.y];
+  const zs = [min.z, max.z];
+  for (let ix = 0; ix < 2; ix++) {
+    for (let iy = 0; iy < 2; iy++) {
+      for (let iz = 0; iz < 2; iz++) {
+        cornerScratch.set(xs[ix], ys[iy], zs[iz]).applyMatrix4(matrix);
+        target.expandByPoint(cornerScratch);
+      }
+    }
+  }
+}
+
 /**
- * Computes world-space bounding box & size for an Object3D containing GaussianSplat(s).
- * Ported from -splatthat `computeObjectBounds`.
+ * Computes world-space bounding box & size for an Object3D containing SparkJS `SplatMesh`
+ * or standard Three.js splat/mesh children.
  */
 export function computeObjectBounds(object: THREE.Object3D): {
   box: THREE.Box3;
@@ -334,6 +385,7 @@ export function computeObjectBounds(object: THREE.Object3D): {
 } {
   object.updateMatrixWorld(true);
   const box = new THREE.Box3();
+  const cornerScratch = new THREE.Vector3();
   let foundSplat = false;
 
   object.traverse((child) => {
@@ -341,72 +393,46 @@ export function computeObjectBounds(object: THREE.Object3D): {
       isGaussianSplat?: boolean;
       boundingBox?: THREE.Box3 | null;
       computeBoundingBox?: () => void;
+      getBoundingBox?: (centersOnly?: boolean) => THREE.Box3;
       matrixWorld: THREE.Matrix4;
     };
+
+    if (typeof maybeSplat.getBoundingBox === 'function') {
+      try {
+        const localBox = maybeSplat.getBoundingBox(true);
+        if (isFiniteBox(localBox)) {
+          expandBoxByTransformedBox(box, localBox, maybeSplat.matrixWorld, cornerScratch);
+          foundSplat = true;
+          return;
+        }
+      } catch {
+        // Fallback below if SplatMesh isn't initialized yet
+      }
+    }
+
     if (maybeSplat.isGaussianSplat) {
       if (!maybeSplat.boundingBox && typeof maybeSplat.computeBoundingBox === 'function') {
         maybeSplat.computeBoundingBox();
       }
-      if (maybeSplat.boundingBox && !maybeSplat.boundingBox.isEmpty()) {
-        const min = maybeSplat.boundingBox.min;
-        const max = maybeSplat.boundingBox.max;
-        const corners = [
-          new THREE.Vector3(min.x, min.y, min.z),
-          new THREE.Vector3(min.x, min.y, max.z),
-          new THREE.Vector3(min.x, max.y, min.z),
-          new THREE.Vector3(min.x, max.y, max.z),
-          new THREE.Vector3(max.x, min.y, min.z),
-          new THREE.Vector3(max.x, min.y, max.z),
-          new THREE.Vector3(max.x, max.y, min.z),
-          new THREE.Vector3(max.x, max.y, max.z),
-        ];
-        for (const corner of corners) {
-          corner.applyMatrix4(maybeSplat.matrixWorld);
-          box.expandByPoint(corner);
-        }
+      if (maybeSplat.boundingBox && isFiniteBox(maybeSplat.boundingBox)) {
+        expandBoxByTransformedBox(box, maybeSplat.boundingBox, maybeSplat.matrixWorld, cornerScratch);
         foundSplat = true;
       }
     }
   });
 
-  if (!foundSplat || box.isEmpty()) {
+  if (!foundSplat || !isFiniteBox(box)) {
+    box.makeEmpty();
     box.setFromObject(object);
   }
 
-  if (box.isEmpty()) {
+  if (!isFiniteBox(box)) {
     box.set(new THREE.Vector3(-1, 0, -1), new THREE.Vector3(1, 2, 1));
   }
 
   const center = box.getCenter(new THREE.Vector3());
   const size = box.getSize(new THREE.Vector3());
   return { box, center, size };
-}
-
-async function parseSplatGeometryFromBuffer(
-  buffer: ArrayBuffer,
-  format: OverlaySplatFormat
-): Promise<THREE.BufferGeometry> {
-  if (buffer.byteLength === 0) {
-    throw new Error('Splat file is empty (0 bytes).');
-  }
-  switch (format) {
-    case 'spz': {
-      const loader = new SPZLoader();
-      return await Promise.resolve(loader.parse(buffer));
-    }
-    case 'splat': {
-      const loader = new SPLATLoader();
-      return await Promise.resolve(loader.parse(buffer));
-    }
-    case 'ksplat': {
-      const loader = new KSPLATLoader();
-      return await Promise.resolve(loader.parse(buffer));
-    }
-    case 'ply': {
-      const loader = new GaussianSplatPLYLoader();
-      return await Promise.resolve(loader.parse(buffer));
-    }
-  }
 }
 
 function detectSoftwareWebGL(): boolean {
@@ -477,13 +503,42 @@ function extractCesiumCameraPose(
   };
 }
 
+function readSplatMeshCount(splatMesh: SplatMesh): number {
+  const fromSource = splatMesh.splats?.getNumSplats?.();
+  if (typeof fromSource === 'number' && Number.isFinite(fromSource) && fromSource > 0) {
+    return fromSource;
+  }
+  const fromPacked = splatMesh.packedSplats?.numSplats;
+  if (typeof fromPacked === 'number' && Number.isFinite(fromPacked) && fromPacked > 0) {
+    return fromPacked;
+  }
+  const fromExt = splatMesh.extSplats?.numSplats;
+  if (typeof fromExt === 'number' && Number.isFinite(fromExt) && fromExt > 0) {
+    return fromExt;
+  }
+  return 0;
+}
+
+function computeLocalSplatBounds(splatMesh: SplatMesh): THREE.Box3 {
+  try {
+    const rawBox = splatMesh.getBoundingBox(true);
+    if (isFiniteBox(rawBox)) {
+      return rawBox.clone();
+    }
+  } catch {
+    // Fall back to unit bounding box if splat centers are degenerate
+  }
+  return new THREE.Box3(new THREE.Vector3(-1, 0, -1), new THREE.Vector3(1, 2, 1));
+}
+
 interface CachedSurveySplat {
   surveyId: string;
   sourceKey: string;
   format: OverlaySplatFormat;
   pivot: THREE.Group;
   holder: THREE.Group;
-  splat: GaussianSplat;
+  splat: SplatMesh;
+  localBounds: THREE.Box3;
   splatCount: number;
   originalSplatCount: number;
   wasDownsampled: boolean;
@@ -492,7 +547,7 @@ interface CachedSurveySplat {
 }
 
 // ============================================================================
-// Splat Overlay Manager
+// SparkJS Splat Overlay Manager
 // ============================================================================
 
 export function createSplatOverlayManager(
@@ -504,10 +559,11 @@ export function createSplatOverlayManager(
   };
 
   let canvas: HTMLCanvasElement | null = null;
-  let renderer: THREE.WebGPURenderer | null = null;
+  let renderer: THREE.WebGLRenderer | null = null;
+  let sparkRenderer: SparkRenderer | null = null;
   let rendererReady = false;
-  let rendererInitPromise: Promise<'webgpu' | 'webgl2'> | null = null;
-  let activeBackend: 'webgpu' | 'webgl2' | 'uninitialized' = 'uninitialized';
+  let rendererInitPromise: Promise<SplatOverlayBackend> | null = null;
+  let activeBackend: SplatOverlayBackend | 'uninitialized' = 'uninitialized';
   let isSoftwareGl = false;
 
   const scene = new THREE.Scene();
@@ -526,6 +582,9 @@ export function createSplatOverlayManager(
   const tmpUp = new THREE.Vector3();
   const tmpBack = new THREE.Vector3();
   const tmpPos = new THREE.Vector3();
+  const tmpBox = new THREE.Box3();
+  const tmpCenter = new THREE.Vector3();
+  const tmpCorner = new THREE.Vector3();
 
   function ensureCanvas(): HTMLCanvasElement {
     if (canvas) return canvas;
@@ -544,56 +603,56 @@ export function createSplatOverlayManager(
     return c;
   }
 
-  async function ensureRenderer(): Promise<'webgpu' | 'webgl2'> {
-    if (renderer && rendererReady && activeBackend !== 'uninitialized') {
+  async function ensureRenderer(): Promise<SplatOverlayBackend> {
+    if (renderer && sparkRenderer && rendererReady && activeBackend !== 'uninitialized') {
       return activeBackend;
     }
     if (rendererInitPromise) {
       return rendererInitPromise;
     }
 
-    rendererInitPromise = (async () => {
+    rendererInitPromise = Promise.resolve().then(() => {
       const overlayCanvas = ensureCanvas();
       isSoftwareGl = detectSoftwareWebGL();
-      const hasWebGPU = typeof navigator !== 'undefined' && 'gpu' in navigator;
 
-      const initWith = async (forceWebGL: boolean): Promise<'webgpu' | 'webgl2'> => {
-        const candidate = new THREE.WebGPURenderer({
-          canvas: overlayCanvas,
-          alpha: true,
-          antialias: !isSoftwareGl,
-          forceWebGL,
-        });
-        await candidate.init();
-        candidate.setClearColor(0x000000, 0);
-        candidate.outputColorSpace = THREE.SRGBColorSpace;
-        candidate.toneMapping = THREE.NoToneMapping;
-        renderer = candidate;
-        rendererReady = true;
-        activeBackend = forceWebGL ? 'webgl2' : 'webgpu';
-        return activeBackend;
-      };
+      // SparkJS explicitly recommends antialias: false on WebGLRenderer for performance
+      // and accurate Gaussian alpha accumulation; preserveDrawingBuffer enables crisp
+      // synchronous canvas compositing onto Cesium captures/snapshots.
+      const candidate = new THREE.WebGLRenderer({
+        canvas: overlayCanvas,
+        alpha: true,
+        antialias: false,
+        premultipliedAlpha: true,
+        preserveDrawingBuffer: true,
+        powerPreference: 'high-performance',
+      });
+      candidate.setClearColor(0x000000, 0);
+      candidate.outputColorSpace = THREE.SRGBColorSpace;
+      candidate.toneMapping = THREE.NoToneMapping;
 
-      if (hasWebGPU) {
-        try {
-          const backend = await initWith(false);
-          log('Splat overlay renderer initialized (WebGPU).', 'ok');
-          return backend;
-        } catch (gpuErr: any) {
-          log(
-            `WebGPU overlay init unavailable (${gpuErr?.message || 'fallback'}), switching to WebGL2...`,
-            'warn'
-          );
-        }
-      }
+      const spark = new SparkRenderer({
+        renderer: candidate,
+        premultipliedAlpha: true,
+        autoUpdate: true,
+        preUpdate: true,
+        sortRadial: true,
+        preBlurAmount: 0.0,
+        blurAmount: 0.3,
+        enableLod: false,
+      });
+      scene.add(spark);
 
-      const backend = await initWith(true);
+      renderer = candidate;
+      sparkRenderer = spark;
+      rendererReady = true;
+      activeBackend = 'spark-webgl2';
+
       log(
-        `Splat overlay renderer initialized (WebGL2 fallback${isSoftwareGl ? ' · software GPU budget' : ''}).`,
+        `Splat overlay renderer initialized (SparkJS WebGL2 · full resolution${isSoftwareGl ? ' · software GL' : ''}).`,
         'ok'
       );
-      return backend;
-    })();
+      return activeBackend;
+    });
 
     try {
       return await rendererInitPromise;
@@ -611,44 +670,34 @@ export function createSplatOverlayManager(
     const upAxis: SplatUpAxis = p.upAxis === 'z-up' ? 'z-up' : 'y-up';
     const originMode: SplatOriginMode = p.originMode === 'enu-origin' ? 'enu-origin' : 'auto-ground';
 
-    // Apply source up-axis conversion on the inner mesh before grounding/origin offset:
+    // Apply source up-axis conversion on the inner SplatMesh before grounding/origin offset:
     // - 'y-up' (glTF / render_views.py --yup): identity
     // - 'z-up' (Blender / COLMAP / ENU Z-up): rotate -90 deg around X so +Z becomes +Y (Up) and +Y (North) becomes -Z
     entry.splat.rotation.set(upAxis === 'z-up' ? -Math.PI * 0.5 : 0, 0, 0);
     entry.splat.position.set(0, 0, 0);
+    entry.splat.updateMatrix();
     entry.holder.position.set(0, 0, 0);
-    entry.holder.updateMatrixWorld(true);
 
     if (originMode === 'auto-ground') {
-      const bounds = computeObjectBounds(entry.holder);
-      entry.holder.position.set(-bounds.center.x, -bounds.box.min.y, -bounds.center.z);
+      tmpBox.makeEmpty();
+      expandBoxByTransformedBox(tmpBox, entry.localBounds, entry.splat.matrix, tmpCorner);
+      if (isFiniteBox(tmpBox)) {
+        tmpBox.getCenter(tmpCenter);
+        entry.holder.position.set(-tmpCenter.x, -tmpBox.min.y, -tmpCenter.z);
+      }
     }
 
     entry.pivot.position.set(0, totalVerticalOffset, 0);
     entry.pivot.rotation.set(0, headingRad, 0);
     entry.pivot.scale.setScalar(scale);
     entry.pivot.updateMatrixWorld(true);
+    sparkRenderer?.setDirty();
   }
 
   function disposeEntry(entry: CachedSurveySplat): void {
     scene.remove(entry.pivot);
     try {
-      entry.splat.splatGeometry?.dispose();
-    } catch {
-      // ignore
-    }
-    try {
-      entry.splat.geometry?.dispose();
-    } catch {
-      // ignore
-    }
-    try {
-      const mat = entry.splat.material;
-      if (Array.isArray(mat)) {
-        mat.forEach((m) => m.dispose());
-      } else {
-        mat?.dispose();
-      }
+      entry.splat.dispose();
     } catch {
       // ignore
     }
@@ -658,9 +707,14 @@ export function createSplatOverlayManager(
     for (const [id, entry] of entries) {
       entry.pivot.visible = id === activeSurveyId;
     }
+    const hasVisible = Boolean(activeSurveyId && entries.has(activeSurveyId));
     if (canvas) {
-      const hasVisible = Boolean(activeSurveyId && entries.has(activeSurveyId));
       canvas.style.opacity = hasVisible ? '1' : '0';
+    }
+    if (hasVisible) {
+      sparkRenderer?.setDirty();
+    } else {
+      sparkRenderer?.clearSplats();
     }
   }
 
@@ -668,7 +722,8 @@ export function createSplatOverlayManager(
     if (!renderer || !rendererReady) return;
     const w = Math.max(1, Math.round(targetCssW));
     const h = Math.max(1, Math.round(targetCssH));
-    const clampedDpr = Math.max(1, Math.min(2, dpr));
+    const maxDpr = isSoftwareGl ? 1 : 2;
+    const clampedDpr = Math.max(1, Math.min(maxDpr, dpr));
     if (w !== lastViewportWidth || h !== lastViewportHeight || clampedDpr !== lastPixelRatio) {
       renderer.setPixelRatio(clampedDpr);
       renderer.setSize(w, h, false);
@@ -711,42 +766,54 @@ export function createSplatOverlayManager(
     sourceKey: string,
     format: OverlaySplatFormat,
     buffer: ArrayBuffer,
-    placement: SplatPlacement
+    placement: SplatPlacement,
+    fileName?: string
   ): Promise<LoadedSplatResult> {
-    const backend = await ensureRenderer();
+    if (buffer.byteLength === 0) {
+      throw new Error('Splat file is empty (0 bytes).');
+    }
 
-    const rawGeometry = await parseSplatGeometryFromBuffer(buffer, format);
-    const centerAttr = rawGeometry.getAttribute('position') as THREE.BufferAttribute | undefined;
-    const rawCount = centerAttr?.count ?? 0;
-    if (rawCount <= 0) {
-      rawGeometry.dispose();
+    const backend = await ensureRenderer();
+    const fileType = overlayFormatToSparkFileType(format);
+
+    const splatMesh = new SplatMesh({
+      fileBytes: new Uint8Array(buffer),
+      fileType,
+      fileName: fileName || sourceKey,
+    });
+
+    try {
+      await splatMesh.initialized;
+    } catch (initErr: any) {
+      try {
+        splatMesh.dispose();
+      } catch {
+        // ignore
+      }
+      throw new Error(
+        initErr?.message
+          ? `Failed to decode ${format.toUpperCase()} splat: ${initErr.message}`
+          : `Failed to decode ${format.toUpperCase()} splat.`
+      );
+    }
+
+    const splatCount = readSplatMeshCount(splatMesh);
+    if (splatCount <= 0) {
+      splatMesh.dispose();
       throw new Error(`Parsed 0 splats from ${format.toUpperCase()} asset.`);
     }
 
-    const budget = isSoftwareGl ? SOFTWARE_GL_SPLAT_BUDGET : DEFAULT_GPU_SPLAT_BUDGET;
-    const { geometry, originalCount, finalCount, wasDownsampled } =
-      downsampleGaussianSplatGeometry(rawGeometry, budget);
+    log(
+      `Loaded ${splatCount.toLocaleString()} Gaussian splats at full resolution (${format.toUpperCase()} · ${backend.toUpperCase()}).`,
+      'ok'
+    );
 
-    if (wasDownsampled) {
-      log(
-        `GPU budget safeguard: downsampled ${originalCount.toLocaleString()} -> ${finalCount.toLocaleString()} splats (${format.toUpperCase()}).`,
-        'warn'
-      );
-    } else {
-      log(
-        `Loaded ${finalCount.toLocaleString()} Gaussian splats (${format.toUpperCase()} · ${backend.toUpperCase()}).`,
-        'ok'
-      );
-    }
-
-    const splatMesh = new GaussianSplat(geometry, { autoSort: true });
     splatMesh.frustumCulled = false;
-    splatMesh.computeBoundingBox();
-    splatMesh.computeBoundingSphere();
+    const localBounds = computeLocalSplatBounds(splatMesh);
+    const localSize = localBounds.getSize(new THREE.Vector3());
 
     const splatHolder = new THREE.Group();
     splatHolder.add(splatMesh);
-    const bounds = computeObjectBounds(splatHolder);
 
     const pivot = new THREE.Group();
     pivot.name = `survey-splat-${surveyId}`;
@@ -766,13 +833,14 @@ export function createSplatOverlayManager(
       pivot,
       holder: splatHolder,
       splat: splatMesh,
-      splatCount: finalCount,
-      originalSplatCount: originalCount,
-      wasDownsampled,
+      localBounds,
+      splatCount,
+      originalSplatCount: splatCount,
+      wasDownsampled: false,
       boundsSizeMeters: [
-        Number(bounds.size.x.toFixed(2)),
-        Number(bounds.size.y.toFixed(2)),
-        Number(bounds.size.z.toFixed(2)),
+        Number(localSize.x.toFixed(2)),
+        Number(localSize.y.toFixed(2)),
+        Number(localSize.z.toFixed(2)),
       ],
       placement: {
         anchor: { ...placement.anchor },
@@ -795,9 +863,9 @@ export function createSplatOverlayManager(
       surveyId,
       sourceKey,
       format,
-      splatCount: finalCount,
-      originalSplatCount: originalCount,
-      wasDownsampled,
+      splatCount,
+      originalSplatCount: splatCount,
+      wasDownsampled: false,
       boundsSizeMeters: entry.boundsSizeMeters,
       anchor: { ...entry.placement.anchor },
       backend,
@@ -815,10 +883,10 @@ export function createSplatOverlayManager(
     }
     const format = inferOverlaySplatFormat(trimmed);
     if (!format) {
-      throw new Error('Unsupported splat URL format. Expected .spz, .ply, .splat, or .ksplat.');
+      throw new Error('Unsupported splat URL format. Expected .spz, .sog, .ply, .splat, .ksplat, or .rad.');
     }
 
-    // Reuse cached geometry if this exact survey+URL is already loaded
+    // Reuse cached SplatMesh if this exact survey+URL is already loaded
     const existing = entries.get(surveyId);
     if (existing && existing.sourceKey === trimmed) {
       existing.placement = {
@@ -842,7 +910,7 @@ export function createSplatOverlayManager(
         wasDownsampled: existing.wasDownsampled,
         boundsSizeMeters: existing.boundsSizeMeters,
         anchor: { ...existing.placement.anchor },
-        backend: activeBackend === 'webgl2' ? 'webgl2' : 'webgpu',
+        backend: activeBackend === 'uninitialized' ? 'spark-webgl2' : activeBackend,
       };
     }
 
@@ -860,7 +928,8 @@ export function createSplatOverlayManager(
     }
 
     const buffer = await response.arrayBuffer();
-    return installParsedSplat(surveyId, trimmed, format, buffer, placement);
+    const cleanFileName = trimmed.split(/[?#]/)[0].split('/').pop() || trimmed;
+    return installParsedSplat(surveyId, trimmed, format, buffer, placement, cleanFileName);
   }
 
   async function loadSurveySplatFromFile(
@@ -871,11 +940,11 @@ export function createSplatOverlayManager(
     const format = inferOverlaySplatFormat(file.name);
     if (!format) {
       throw new Error(
-        `Unsupported file "${file.name}". Drop a .spz, .ply, .splat, or .ksplat file.`
+        `Unsupported file "${file.name}". Drop a .spz, .sog, .ply, .splat, .ksplat, or .rad file.`
       );
     }
     const buffer = await file.arrayBuffer();
-    return installParsedSplat(surveyId, `file:${file.name}`, format, buffer, placement);
+    return installParsedSplat(surveyId, `file:${file.name}`, format, buffer, placement, file.name);
   }
 
   function setActiveSurvey(surveyId: string | null): void {
@@ -1012,6 +1081,15 @@ export function createSplatOverlayManager(
       disposeEntry(entry);
     }
     entries.clear();
+    if (sparkRenderer) {
+      try {
+        scene.remove(sparkRenderer);
+        sparkRenderer.dispose();
+      } catch {
+        // ignore
+      }
+      sparkRenderer = null;
+    }
     if (renderer) {
       try {
         renderer.dispose();
@@ -1020,6 +1098,7 @@ export function createSplatOverlayManager(
       }
       renderer = null;
       rendererReady = false;
+      activeBackend = 'uninitialized';
     }
     if (canvas) {
       canvas.remove();

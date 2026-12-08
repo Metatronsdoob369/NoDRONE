@@ -8313,7 +8313,7 @@ let cameraPathRemove: (() => void) | null = null;
       const splatFile = files.find((f) => isSupportedSplatFileName(f.name));
       if (!splatFile) {
         if (files.length > 0) {
-          showToast('Unsupported drop file. Drop a .spz, .ply, .splat, or .ksplat splat file.', 'error');
+          showToast('Unsupported drop file. Drop a .spz, .sog, .ply, .splat, .ksplat, or .rad splat file.', 'error');
         }
         return;
       }
