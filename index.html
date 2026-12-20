@@ -739,11 +739,15 @@
               <input id="chk-box-heldout" type="checkbox" class="accent-sky-400 rounded cursor-pointer" />
               <span>Held-out set (20 views)</span>
             </label>
+            <label for="chk-box-metric-depth" title="Export per-frame 16-bit grayscale PNG metric depth maps (depth/*.png) from Cesium's depth buffer and wire depth_file_path + depth_unit_scale_factor into transforms.json" class="flex items-center gap-1.5 cursor-pointer select-none whitespace-nowrap">
+              <input id="chk-box-metric-depth" type="checkbox" checked class="accent-emerald-400 rounded cursor-pointer" />
+              <span>Metric depth (16-bit)</span>
+            </label>
           </div>
 
           <div class="space-y-1.5">
             <div class="grid grid-cols-2 gap-1.5">
-              <button id="btn-box-capture-bundle" type="button" disabled title="Capture PNG frames + transforms.json + COLMAP sparse/0 + camera_matrices.json into a ZIP" class="chrono-pusher chrono-pusher-gold py-2 px-2.5 rounded-lg text-xs font-semibold disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer whitespace-nowrap">
+              <button id="btn-box-capture-bundle" type="button" disabled title="Capture PNG frames + 16-bit metric depth maps + transforms.json + COLMAP sparse/0 + camera_matrices.json into a ZIP" class="chrono-pusher chrono-pusher-gold py-2 px-2.5 rounded-lg text-xs font-semibold disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer whitespace-nowrap">
                 Capture Bundle
               </button>
               <button id="btn-box-to-render-path" type="button" disabled title="Load this multi-ring orbit directly into Render Path to preview the 3D dome or render to Folder / chunked ZIP" class="chrono-pusher py-2 px-2.5 rounded-lg text-xs font-medium text-sky-200 disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer whitespace-nowrap">

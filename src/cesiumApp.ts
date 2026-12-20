@@ -73,6 +73,12 @@ import {
   type SplatOverlayManager,
 } from './splatOverlay';
 import {
+  CesiumDepthCaptureSession,
+  depthFilePathForFrame,
+  selectMetricDepthUnitScale,
+  type MetricDepthSource,
+} from './depthMapExport';
+import {
   buildFlightExport,
   isFlightCameraPathDocument,
   isFlightTrajectoryDocument,
@@ -4149,9 +4155,11 @@ let cameraPathRemove: (() => void) | null = null;
     const chkTrainingMode = el<HTMLInputElement>('chk-box-training-mode');
     const selectTrainingSSE = el<HTMLSelectElement>('select-box-training-sse');
     const chkHeldOut = el<HTMLInputElement>('chk-box-heldout');
+    const chkMetricDepth = el<HTMLInputElement>('chk-box-metric-depth');
     const trainingMode = chkTrainingMode ? chkTrainingMode.checked : geoBoxTrainingMode;
     const trainingSSE = parseTrainingModeSSE(selectTrainingSSE ? selectTrainingSSE.value : geoBoxTrainingSSE);
     const includeHeldOut = chkHeldOut ? chkHeldOut.checked : geoBoxIncludeHeldOut;
+    const includeMetricDepth = chkMetricDepth ? chkMetricDepth.checked : true;
 
     const poses = computeGeoBoxCaptureRig(boxSnapshot, geoBoxCaptureViews, [targetW, targetH]);
     const heldOutPoses = includeHeldOut
@@ -4249,6 +4257,12 @@ let cameraPathRemove: (() => void) | null = null;
       frameFileNames: string[];
       capturedPoses: CapturedPose<GeoBoxRigPose>[];
       anyOverlaySplats: boolean;
+      depthFileNamesByFrame: Map<string, string>;
+      depthCapturedCount: number;
+      depthSources: Set<MetricDepthSource>;
+      depthMinMeters: number;
+      depthMaxMeters: number;
+      depthClippedPixels: number;
     }
 
     const createPassStats = (): BundleCapturePassStats => ({
@@ -4264,6 +4278,12 @@ let cameraPathRemove: (() => void) | null = null;
       frameFileNames: [],
       capturedPoses: [],
       anyOverlaySplats: false,
+      depthFileNamesByFrame: new Map<string, string>(),
+      depthCapturedCount: 0,
+      depthSources: new Set<MetricDepthSource>(),
+      depthMinMeters: Number.POSITIVE_INFINITY,
+      depthMaxMeters: 0,
+      depthClippedPixels: 0,
     });
 
     // Box-base ENU frame inverse for live Cesium camera read-back & real 3D surface point sampling
@@ -4286,6 +4306,8 @@ let cameraPathRemove: (() => void) | null = null;
       (mx, p) => Math.max(mx, Math.hypot(p.enuPositionMeters[0], p.enuPositionMeters[1], p.enuPositionMeters[2])),
       Math.max(100, boxRadiusMeters * 2.5)
     );
+    const depthUnitScaleFactor = selectMetricDepthUnitScale(maxCamDistMeters * 3.0);
+    const depthCaptureSession = includeMetricDepth ? new CesiumDepthCaptureSession() : null;
     const pointAccumulator = new SurfacePointAccumulator({
       innerRadiusMeters: Math.max(40, boxRadiusMeters * 2.2),
       maxRadiusMeters: Math.max(1500, maxCamDistMeters * 4.5),
@@ -4651,6 +4673,47 @@ let cameraPathRemove: (() => void) | null = null;
             data: pngBytes,
           });
           stats.frameFileNames.push(p.fileName);
+
+          // Capture matching 16-bit grayscale metric Z-depth PNG directly from Cesium's resolved depth buffer
+          if (depthCaptureSession) {
+            try {
+              const depthCapture = await depthCaptureSession.captureFrame(
+                viewer,
+                targetW,
+                targetH,
+                depthUnitScaleFactor,
+                {
+                  triggerPickResolve: true,
+                  cesiumCartesian2Ctor: Cesium.Cartesian2,
+                }
+              );
+              if (depthCapture) {
+                const depthPath = depthFilePathForFrame(p.fileName);
+                zipEntries.push({
+                  name: depthPath,
+                  data: depthCapture.pngBytes,
+                });
+                stats.depthFileNamesByFrame.set(p.fileName, depthPath);
+                stats.depthCapturedCount++;
+                stats.depthSources.add(depthCapture.depthSource);
+                if (
+                  depthCapture.minDepthMeters !== null &&
+                  depthCapture.minDepthMeters < stats.depthMinMeters
+                ) {
+                  stats.depthMinMeters = depthCapture.minDepthMeters;
+                }
+                if (
+                  depthCapture.maxDepthMeters !== null &&
+                  depthCapture.maxDepthMeters > stats.depthMaxMeters
+                ) {
+                  stats.depthMaxMeters = depthCapture.maxDepthMeters;
+                }
+                stats.depthClippedPixels += depthCapture.clippedPixelCount;
+              }
+            } catch {
+              // Keep bundle resilient; missing depth frames are omitted from transforms.json and logged honestly
+            }
+          }
         }
         return stats;
       };
@@ -4748,6 +4811,19 @@ let cameraPathRemove: (() => void) | null = null;
             perFrameWaitMs: stats.perFrameWaitMs,
             perViewTileStats: stats.perViewTileStats,
             frameFileNames: stats.frameFileNames,
+            metricDepthEnabled: includeMetricDepth,
+            metricDepthCapturedCount: stats.depthCapturedCount,
+            metricDepthUnitScaleFactor: stats.depthCapturedCount > 0 ? depthUnitScaleFactor : null,
+            metricDepthSources: Array.from(stats.depthSources),
+            metricDepthMinMeters:
+              stats.depthCapturedCount > 0 && Number.isFinite(stats.depthMinMeters)
+                ? stats.depthMinMeters
+                : null,
+            metricDepthMaxMeters:
+              stats.depthCapturedCount > 0 && stats.depthMaxMeters > 0
+                ? stats.depthMaxMeters
+                : null,
+            metricDepthClippedPixels: stats.depthClippedPixels,
             overlaySplats: stats.anyOverlaySplats,
             overlaySplatCount: maxOverlaySplatCount,
             perFrameSplatCount: stats.perFrameSplatCount,
@@ -4780,15 +4856,36 @@ let cameraPathRemove: (() => void) | null = null;
           [targetW, targetH]
         );
         const geoJson = buildGeoBoxGeoJson(boxSnapshot);
+        const buildDepthMapMeta = (stats: BundleCapturePassStats) =>
+          stats.depthCapturedCount > 0
+            ? {
+                format: 'png16-grayscale' as const,
+                depth_unit_scale_factor: depthUnitScaleFactor,
+                encoding: `eye_z_meters = uint16 * ${depthUnitScaleFactor}; 0 = sky/invalid`,
+                max_representable_meters: Number((65535 * depthUnitScaleFactor).toFixed(3)),
+                captured_count: stats.depthCapturedCount,
+                depth_sources: Array.from(stats.depthSources),
+              }
+            : undefined;
+
         // Training manifests strictly include ONLY training poses (never held-out poses)
-        const transformsJson = buildNerfstudioTransformsJson(capturedTrainingPoses, {
-          siteName: m.name,
-          anchor,
-          plyFilePath,
-          maskPath: attributionMaskPath,
-          pointCloudSource,
-          pointCloudCount: realSurfacePoints.length,
-        });
+        const transformsJson = buildNerfstudioTransformsJson(
+          capturedTrainingPoses.map((p) => ({
+            ...p,
+            depthFileName: trainingStats.depthFileNamesByFrame.get(p.fileName),
+          })),
+          {
+            siteName: m.name,
+            anchor,
+            plyFilePath,
+            maskPath: attributionMaskPath,
+            pointCloudSource,
+            pointCloudCount: realSurfacePoints.length,
+            depthUnitScaleFactor:
+              trainingStats.depthCapturedCount > 0 ? depthUnitScaleFactor : undefined,
+            depthMapMeta: buildDepthMapMeta(trainingStats),
+          }
+        );
         const colmapSparse = buildColmapSparseTextFiles(capturedTrainingPoses, realSurfacePoints);
         const renderLogJson = buildBundleRenderLog(trainingStats, 'capture-bundle-zip', true);
 
@@ -4861,16 +4958,23 @@ let cameraPathRemove: (() => void) | null = null;
 
         if (includeHeldOut && heldOutStats.frameFileNames.length > 0) {
           const heldOutTransformsJson = buildNerfstudioTransformsJson(
-            capturedHeldOutPoses.map((p) => ({
-              ...p,
-              fileName: p.fileName.replace(/^heldout\//, ''),
-            })),
+            capturedHeldOutPoses.map((p) => {
+              const rawDepthPath = heldOutStats.depthFileNamesByFrame.get(p.fileName);
+              return {
+                ...p,
+                fileName: p.fileName.replace(/^heldout\//, ''),
+                depthFileName: rawDepthPath ? rawDepthPath.replace(/^heldout\//, '') : undefined,
+              };
+            }),
             {
               siteName: m.name,
               anchor,
               maskPath: attributionMaskPath ? `../${attributionMaskPath}` : undefined,
               pointCloudSource,
               pointCloudCount: realSurfacePoints.length,
+              depthUnitScaleFactor:
+                heldOutStats.depthCapturedCount > 0 ? depthUnitScaleFactor : undefined,
+              depthMapMeta: buildDepthMapMeta(heldOutStats),
             }
           );
           const heldOutRenderLogJson = buildBundleRenderLog(
@@ -4947,12 +5051,17 @@ let cameraPathRemove: (() => void) | null = null;
         const totalTimedOutViews =
           trainingStats.timedOutViews.length + heldOutStats.timedOutViews.length;
         const bundleTimeoutWarning = formatTimeoutWarningToast(totalTimedOutViews, 'view');
+        const totalDepthFrames =
+          trainingStats.depthCapturedCount + heldOutStats.depthCapturedCount;
+        const depthSummary = includeMetricDepth
+          ? ` · ${totalDepthFrames} depth PNGs`
+          : '';
         const ptsSummary =
           realSurfacePoints.length > 0
             ? `${realSurfacePoints.length.toLocaleString()} surface pts`
             : '0 surface pts';
         showToast(
-          `Studio Bundle ready (${activeSurvey.surveyId}): ${poses.length} views${heldOutSuffix} · ${ptsSummary} @ ${targetW}×${targetH} (${formatFileSizeMb(zipBlob.size)})`
+          `Studio Bundle ready (${activeSurvey.surveyId}): ${poses.length} views${heldOutSuffix}${depthSummary} · ${ptsSummary} @ ${targetW}×${targetH} (${formatFileSizeMb(zipBlob.size)})`
         );
         if (realSurfacePoints.length === 0) {
           showToast(
@@ -4960,11 +5069,17 @@ let cameraPathRemove: (() => void) | null = null;
             'warn'
           );
         }
+        if (includeMetricDepth && totalDepthFrames === 0) {
+          showToast(
+            'Warning: 0 metric depth maps were read from WebGL2; depth_file_path was omitted from transforms.json.',
+            'warn'
+          );
+        }
         if (bundleTimeoutWarning) {
           showToast(bundleTimeoutWarning, 'warn');
         }
         logEvent(
-          `Exported Splat Studio Bundle "${fileName}" linked to survey "${activeSurvey.surveyId}" (${poses.length} PNG views${heldOutSuffix}, ${realSurfacePoints.length} sampled 3D surface points, ${targetW}×${targetH}, trainingMode=${trainingMode}, timedOutViews=${totalTimedOutViews}).`,
+          `Exported Splat Studio Bundle "${fileName}" linked to survey "${activeSurvey.surveyId}" (${poses.length} PNG views${heldOutSuffix}, ${totalDepthFrames} metric depth PNGs @ scale=${depthUnitScaleFactor}m, ${realSurfacePoints.length} sampled 3D surface points, ${targetW}×${targetH}, trainingMode=${trainingMode}, timedOutViews=${totalTimedOutViews}).`,
           totalTimedOutViews > 0 || realSurfacePoints.length === 0 ? 'warn' : 'ok'
         );
       } else if (geoBoxCaptureCancelled) {
@@ -4975,6 +5090,7 @@ let cameraPathRemove: (() => void) | null = null;
       showToast(`Studio Bundle capture failed: ${err?.message || err}`, 'error');
       logEvent(`Studio Bundle capture error: ${err?.message || err}`, 'error');
     } finally {
+      depthCaptureSession?.dispose();
       // Restore canvas & container dimensions, pixel scale, camera, Training mode toggles, helper entities, render loop, and HUD cleanly
       canvas.style.width = savedCanvasStyle.width;
       canvas.style.height = savedCanvasStyle.height;

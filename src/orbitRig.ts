@@ -53,6 +53,7 @@ export interface HeldOutOrbitViewSpec {
 export interface OrbitPoseForTrainer {
   index: number;
   fileName: string;
+  depthFileName?: string;
   c2w_enu_zup_rowmajor: number[];
   c2w_enu_zup_opengl_rowmajor: number[];
   K: PinholeIntrinsics;
@@ -60,6 +61,7 @@ export interface OrbitPoseForTrainer {
 
 export interface NerfstudioTransformsFrame {
   file_path: string;
+  depth_file_path?: string;
   mask_path?: string;
   transform_matrix: [
     [number, number, number, number],
@@ -67,6 +69,15 @@ export interface NerfstudioTransformsFrame {
     [number, number, number, number],
     [number, number, number, number],
   ];
+}
+
+export interface NerfstudioDepthMapMeta {
+  format: 'png16-grayscale';
+  depth_unit_scale_factor: number;
+  encoding: string;
+  max_representable_meters: number;
+  captured_count: number;
+  depth_sources?: string[];
 }
 
 export interface NerfstudioTransformsDocument {
@@ -85,6 +96,7 @@ export interface NerfstudioTransformsDocument {
   camera_angle_y: number;
   applied_scale: number;
   ply_file_path?: string;
+  depth_unit_scale_factor?: number;
   nodrone_meta: {
     site: string;
     world_frame: 'ENU_meters_Z_up';
@@ -92,6 +104,7 @@ export interface NerfstudioTransformsDocument {
     anchor_wgs84: SurveySplatAnchor;
     point_cloud_source: 'cesium-surface-pick' | 'none';
     point_cloud_count: number;
+    depth_map?: NerfstudioDepthMapMeta;
     recommended_ns_train_flags: string;
     rescale_note: string;
   };
@@ -341,6 +354,8 @@ export function buildNerfstudioTransformsJson(
     maskPath?: string;
     pointCloudSource?: 'cesium-surface-pick' | 'none';
     pointCloudCount?: number;
+    depthUnitScaleFactor?: number;
+    depthMapMeta?: NerfstudioDepthMapMeta;
   }
 ): NerfstudioTransformsDocument {
   const firstK = poses[0]?.K ?? {
@@ -359,6 +374,10 @@ export function buildNerfstudioTransformsJson(
   const pointCloudCount = Math.max(0, Math.round(options.pointCloudCount ?? 0));
   const pointCloudSource =
     options.pointCloudSource ?? (options.plyFilePath && pointCloudCount > 0 ? 'cesium-surface-pick' : 'none');
+  const hasDepthScale =
+    typeof options.depthUnitScaleFactor === 'number' &&
+    Number.isFinite(options.depthUnitScaleFactor) &&
+    options.depthUnitScaleFactor > 0;
 
   const doc: NerfstudioTransformsDocument = {
     camera_model: 'OPENCV',
@@ -376,6 +395,7 @@ export function buildNerfstudioTransformsJson(
     camera_angle_y: cameraAngleY,
     applied_scale: 1.0,
     ...(options.plyFilePath ? { ply_file_path: options.plyFilePath } : {}),
+    ...(hasDepthScale ? { depth_unit_scale_factor: options.depthUnitScaleFactor } : {}),
     nodrone_meta: {
       site: options.siteName,
       world_frame: 'ENU_meters_Z_up',
@@ -383,6 +403,7 @@ export function buildNerfstudioTransformsJson(
       anchor_wgs84: { ...options.anchor },
       point_cloud_source: pointCloudSource,
       point_cloud_count: pointCloudCount,
+      ...(options.depthMapMeta ? { depth_map: options.depthMapMeta } : {}),
       recommended_ns_train_flags:
         'ns-train splatfacto nerfstudio-data --data . --orientation-method none --center-method none --auto-scale-poses True --load-3D-points True',
       rescale_note:
@@ -390,6 +411,7 @@ export function buildNerfstudioTransformsJson(
     },
     frames: poses.map((p) => ({
       file_path: p.fileName,
+      ...(p.depthFileName ? { depth_file_path: p.depthFileName } : {}),
       ...(options.maskPath ? { mask_path: options.maskPath } : {}),
       transform_matrix: flat16ToNested4x4(p.c2w_enu_zup_opengl_rowmajor),
     })),
