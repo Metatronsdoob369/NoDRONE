@@ -18,6 +18,7 @@ import {
   encodeBinaryPlyPointCloud,
   parseBinaryPlyPointCloud,
   SurfacePointAccumulator,
+  toCesiumPickPixelCenter,
   type SurfacePoint,
 } from '../surfacePointCloud';
 
@@ -165,6 +166,32 @@ describe('Real Cesium surface point cloud accumulation & binary PLY export', () 
     const maxY = Math.max(...quarter.map((c) => c.y));
     expect(minY).toBeLessThan(200);
     expect(maxY).toBeGreaterThan(800);
+  });
+
+  it('maps integer pixel indices to Cesium pickPosition pixel centers without 1-px Y shift', () => {
+    const W = 1920;
+    const H = 1080;
+    for (const [x, y] of [
+      [0, 0],
+      [922, 617],
+      [1919, 1079],
+    ]) {
+      const pt = toCesiumPickPixelCenter(x, y);
+      expect(pt.x).toBe(x + 0.5);
+      expect(pt.y).toBe(y + 0.5);
+
+      // Cesium Picking.js: drawingBufferY = H - windowY; gl.readPixels floors to integer row
+      const dbX = pt.x;
+      const dbY = H - pt.y;
+      expect(Math.floor(dbX)).toBe(x);
+      expect(Math.floor(dbY)).toBe(H - 1 - y); // exact WebGL row for top-down row y
+
+      // Cesium SceneTransforms: NDC unprojection passes through exact pixel center (x+0.5, y+0.5)
+      const ndcX = (dbX / W) * 2 - 1;
+      const ndcY = (dbY / H) * 2 - 1;
+      expect(ndcX).toBeCloseTo(((x + 0.5) / W) * 2 - 1, 12);
+      expect(ndcY).toBeCloseTo(1 - ((y + 0.5) / H) * 2, 12);
+    }
   });
 });
 

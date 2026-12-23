@@ -5,6 +5,7 @@ import {
   decodeCesiumPackedDepthBufferToUint16,
   depthFilePathForFrame,
   encodeGrayscale16Png,
+  extractPickDepthCandidates,
   packDepthToCesiumRgbaBytes,
   selectMetricDepthUnitScale,
 } from '../depthMapExport';
@@ -277,5 +278,82 @@ describe('buildNerfstudioTransformsJson depth wiring', () => {
     expect(doc.depth_unit_scale_factor).toBeUndefined();
     expect(doc.nodrone_meta.depth_map).toBeUndefined();
     expect(doc.frames[0].depth_file_path).toBeUndefined();
+  });
+});
+
+describe('extractPickDepthCandidates (multi-frustum & log-depth span hygiene)', () => {
+  const makePickDepth = (id: string, width = 1920, height = 1080) => ({
+    depthTexture: { _texture: { id }, width, height },
+  });
+
+  it('ignores stale view.pickDepths slots beyond frustumCommandsList.length when frustum count shrinks', () => {
+    const viewer = {
+      scene: {
+        opaqueFrustumNearOffset: 0.9999,
+        frameState: { useLogDepth: true },
+        context: {
+          defaultTexture: {},
+          uniformState: {
+            currentFrustum: { x: 0.1, y: 5e8 },
+            // Stale uniformState from an earlier frame / pickPosition call must NOT override frustumCommandsList[0]
+            log2FarDepthFromNearPlusOne: Math.log2(9.34e6 - 1.0 + 1.0),
+          },
+        },
+        _view: {
+          // Cesium never shrinks pickDepths: slot 1 & 2 are leftovers from an earlier low-oblique frame
+          pickDepths: [makePickDepth('f0'), makePickDepth('stale_f1'), makePickDepth('stale_f2')],
+          frustumCommandsList: [{ near: 2.5, far: 9.85e6 }],
+        },
+      },
+    };
+
+    const { candidates, useLogDepth } = extractPickDepthCandidates(viewer);
+    expect(useLogDepth).toBe(true);
+    expect(candidates).toHaveLength(1);
+    expect((candidates[0].glTexture as unknown as { id: string }).id).toBe('f0');
+    expect(candidates[0].near).toBe(2.5);
+    expect(candidates[0].far).toBe(9.85e6);
+    // Derived strictly from frustumCommandsList[0], NOT stale uniformState.log2FarDepthFromNearPlusOne
+    expect(candidates[0].log2FarDepthFromNearPlusOne).toBeCloseTo(
+      Math.log2(9.85e6 - 2.5 + 1),
+      10
+    );
+  });
+
+  it('applies scene.opaqueFrustumNearOffset to frustums i > 0 matching Cesium Picking.js', () => {
+    const viewer = {
+      scene: {
+        opaqueFrustumNearOffset: 0.9999,
+        frameState: { useLogDepth: true },
+        context: {
+          defaultTexture: {},
+          uniformState: {
+            currentFrustum: { x: 0.1, y: 1e7 },
+            log2FarDepthFromNearPlusOne: 99,
+          },
+        },
+        _view: {
+          pickDepths: [makePickDepth('f0'), makePickDepth('f1')],
+          frustumCommandsList: [
+            { near: 1.0, far: 1000.0 },
+            { near: 1000.0, far: 1e6 },
+          ],
+        },
+      },
+    };
+
+    const { candidates } = extractPickDepthCandidates(viewer);
+    expect(candidates).toHaveLength(2);
+    expect(candidates[0].near).toBe(1.0);
+    expect(candidates[0].far).toBe(1000.0);
+    expect(candidates[0].log2FarDepthFromNearPlusOne).toBeCloseTo(Math.log2(1000.0 - 1.0 + 1), 10);
+
+    const expectedNear1 = 1000.0 * 0.9999;
+    expect(candidates[1].near).toBeCloseTo(expectedNear1, 10);
+    expect(candidates[1].far).toBe(1e6);
+    expect(candidates[1].log2FarDepthFromNearPlusOne).toBeCloseTo(
+      Math.log2(1e6 - expectedNear1 + 1),
+      10
+    );
   });
 });

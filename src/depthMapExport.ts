@@ -489,7 +489,7 @@ void main() {
 }
 `;
 
-interface PickDepthCandidate {
+export interface PickDepthCandidate {
   glTexture: WebGLTexture;
   width: number;
   height: number;
@@ -498,7 +498,19 @@ interface PickDepthCandidate {
   log2FarDepthFromNearPlusOne: number;
 }
 
-function extractPickDepthCandidates(viewer: any): {
+/**
+ * Extracts active per-frustum Cesium `view.pickDepths` candidates matching
+ * CesiumJS `Picking.prototype.pickPositionWorldCoordinates` / `Scene.js`:
+ *
+ * 1. Iterates strictly `0 <= i < frustumCommandsList.length` (Cesium never
+ *    shrinks `view.pickDepths` when frustum count drops between frames, so
+ *    higher indices can hold stale depth textures from an earlier view).
+ * 2. Applies `scene.opaqueFrustumNearOffset` to frustums `i !== 0`.
+ * 3. Computes `log2(far - near + 1)` directly from each active frustum's own
+ *    `(near, far)` rather than reading `uniformState.log2FarDepthFromNearPlusOne`,
+ *    which may reflect a different frustum or `scene.pickPosition` side-effect.
+ */
+export function extractPickDepthCandidates(viewer: any): {
   candidates: PickDepthCandidate[];
   useLogDepth: boolean;
 } {
@@ -513,6 +525,13 @@ function extractPickDepthCandidates(viewer: any): {
   const frustumCommandsList: any[] = Array.isArray(view?.frustumCommandsList)
     ? view.frustumCommandsList
     : [];
+
+  const opaqueNearOffset =
+    typeof scene?.opaqueFrustumNearOffset === 'number' &&
+    Number.isFinite(scene.opaqueFrustumNearOffset) &&
+    scene.opaqueFrustumNearOffset > 0
+      ? scene.opaqueFrustumNearOffset
+      : 1.0;
 
   const curFrustum = uniformState?.currentFrustum;
   const fallbackNear =
@@ -530,8 +549,14 @@ function extractPickDepthCandidates(viewer: any): {
         : Math.max(fallbackNear + 1000, 1e7);
   const uniformLog2Span = uniformState?.log2FarDepthFromNearPlusOne;
 
+  // Match Cesium Picking.js: only frustums present in the current frame's frustumCommandsList are active.
+  const activeCount =
+    frustumCommandsList.length > 0
+      ? Math.min(pickDepths.length, frustumCommandsList.length)
+      : Math.min(pickDepths.length, 1);
+
   const candidates: PickDepthCandidate[] = [];
-  for (let i = 0; i < pickDepths.length; i++) {
+  for (let i = 0; i < activeCount; i++) {
     const pd = pickDepths[i];
     if (!pd) continue;
     const tex =
@@ -552,21 +577,26 @@ function extractPickDepthCandidates(viewer: any): {
     }
 
     const fc = frustumCommandsList[i];
-    const near =
-      typeof fc?.near === 'number' && Number.isFinite(fc.near) && fc.near > 0
-        ? fc.near
-        : fallbackNear;
-    const far =
-      typeof fc?.far === 'number' && Number.isFinite(fc.far) && fc.far > near
-        ? fc.far
-        : fallbackFar;
+    const hasFrustumNear =
+      typeof fc?.near === 'number' && Number.isFinite(fc.near) && fc.near > 0;
+    const hasFrustumFar =
+      typeof fc?.far === 'number' && Number.isFinite(fc.far) && fc.far > (hasFrustumNear ? fc.near : fallbackNear);
+
+    const near = hasFrustumNear
+      ? fc.near * (i !== 0 ? opaqueNearOffset : 1.0)
+      : fallbackNear;
+    const far = hasFrustumFar ? fc.far : fallbackFar;
+
+    // Derive log2 span directly from this frustum's (near, far) (matching UniformState.updateFrustum).
+    // Only fall back to uniformState.log2FarDepthFromNearPlusOne when frustumCommandsList[i] is absent.
     const log2Span =
-      pickDepths.length === 1 &&
-      typeof uniformLog2Span === 'number' &&
-      Number.isFinite(uniformLog2Span) &&
-      uniformLog2Span > 0
-        ? uniformLog2Span
-        : Math.log2(Math.max(2, far - near + 1));
+      hasFrustumNear && hasFrustumFar
+        ? Math.log2(Math.max(2, far - near + 1))
+        : typeof uniformLog2Span === 'number' &&
+            Number.isFinite(uniformLog2Span) &&
+            uniformLog2Span > 0
+          ? uniformLog2Span
+          : Math.log2(Math.max(2, far - near + 1));
 
     candidates.push({
       glTexture: tex._texture as WebGLTexture,
@@ -843,26 +873,39 @@ export class CesiumDepthCaptureSession {
     }
     this.gl = rawGl;
 
-    // Trigger Cesium's native MSAA depth resolve (populates view.pickDepths with Globe + 3D Tiles)
-    if (options?.triggerPickResolve && scene?.pickPositionSupported && typeof scene.pickPosition === 'function') {
-      try {
-        const cx = Math.floor(targetW * 0.5);
-        const cy = Math.floor(targetH * 0.5);
-        const pt = options.cesiumCartesian2Ctor
-          ? new options.cesiumCartesian2Ctor(cx, cy)
-          : { x: cx, y: cy };
-        scene.pickPosition(pt);
-      } catch {
-        // Ignore; fall through to available depth textures
-      }
-    }
-
     let decoded: DecodedMetricDepthBuffer | null = null;
     let depthSource: MetricDepthSource | null = null;
     let useLogDepth = Boolean(scene?.frameState?.useLogDepth ?? scene?.logarithmicDepthBuffer);
 
-    // Tier 1: Cesium's MSAA-resolved `view.pickDepths` (includes Globe + Terrain + Google/Ion 3D Tiles even when globe.show === false)
-    const pickInfo = extractPickDepthCandidates(viewer);
+    // Tier 1: Cesium's MSAA-resolved `view.pickDepths` (already populated by `scene.render()` when `useDepthPicking` is enabled).
+    // Only issue a fallback center `pickPosition` probe if no active `pickDepths` textures exist yet so we avoid perturbing uniformState.
+    let pickInfo = extractPickDepthCandidates(viewer);
+    if (
+      pickInfo.candidates.length === 0 &&
+      options?.triggerPickResolve &&
+      scene?.pickPositionSupported &&
+      typeof scene.pickPosition === 'function'
+    ) {
+      try {
+        const clientW =
+          typeof scene?.canvas?.clientWidth === 'number' && scene.canvas.clientWidth > 0
+            ? scene.canvas.clientWidth
+            : targetW;
+        const clientH =
+          typeof scene?.canvas?.clientHeight === 'number' && scene.canvas.clientHeight > 0
+            ? scene.canvas.clientHeight
+            : targetH;
+        const cx = Math.floor(clientW * 0.5) + 0.5;
+        const cy = Math.floor(clientH * 0.5) + 0.5;
+        const pt = options.cesiumCartesian2Ctor
+          ? new options.cesiumCartesian2Ctor(cx, cy)
+          : { x: cx, y: cy };
+        scene.pickPosition(pt);
+        pickInfo = extractPickDepthCandidates(viewer);
+      } catch {
+        // Ignore; fall through to available depth textures
+      }
+    }
     useLogDepth = pickInfo.useLogDepth;
     if (pickInfo.candidates.length > 0) {
       let merged: DecodedMetricDepthBuffer | null = null;

@@ -229,6 +229,21 @@ export function computeSampleGridDimensions(
   return { cols, rows };
 }
 
+/**
+ * Converts integer top-down pixel indices `(x, y)` to the exact pixel-center
+ * window coordinates `(x + 0.5, y + 0.5)` for CesiumJS `scene.pickPosition`.
+ *
+ * CesiumJS computes `drawingBufferY = drawingBufferHeight - windowY` and passes
+ * it both to `gl.readPixels` (truncating to integer) and to NDC unprojection.
+ * Passing integer `(x, y)` reads top-down row `y - 1` (`H - y`) while
+ * unprojecting through corner `(x, y)` — a 1-px vertical shift and ~0.25 m Z bias.
+ * Passing `(x + 0.5, y + 0.5)` lands on `floor(H - y - 0.5) === H - 1 - y`
+ * (exact top-down row `y`) and unprojects through the exact pixel center.
+ */
+export function toCesiumPickPixelCenter(x: number, y: number): { x: number; y: number } {
+  return { x: x + 0.5, y: y + 0.5 };
+}
+
 function gcd(a: number, b: number): number {
   let x = Math.abs(a);
   let y = Math.abs(b);
