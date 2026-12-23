@@ -103,6 +103,7 @@ import {
   computeSampleGridDimensions,
   encodeBinaryPlyPointCloud,
   SurfacePointAccumulator,
+  toCesiumPickPixelCenter,
 } from './surfacePointCloud';
 import { comparePlannedVsCesium, resolveCapturedPoses, type CapturedPose } from './poseReadback';
 import {
@@ -4613,8 +4614,9 @@ let cameraPathRemove: (() => void) | null = null;
                     break;
                   }
                   const sc = sampleCoords[k];
-                  winScratch.x = sc.x;
-                  winScratch.y = sc.y;
+                  const pickPt = toCesiumPickPixelCenter(sc.x, sc.y);
+                  winScratch.x = pickPt.x;
+                  winScratch.y = pickPt.y;
                   const hit = viewer.scene.pickPosition(winScratch, pickedScratch);
                   if (!hit || !Number.isFinite(hit.x) || !Number.isFinite(hit.y) || !Number.isFinite(hit.z)) {
                     continue;
@@ -4657,7 +4659,20 @@ let cameraPathRemove: (() => void) | null = null;
                 attributionUnionRect.maxY = Math.max(attributionUnionRect.maxY, maxY);
               }
             }
+          }
 
+          // Start GPU depth readback synchronously right after render (before async PNG encoding yields)
+          // so WebGL depth textures & frustumCommandsList stay locked to this exact rendered frame.
+          const depthCapturePromise = depthCaptureSession
+            ? depthCaptureSession
+                .captureFrame(viewer, targetW, targetH, depthUnitScaleFactor, {
+                  triggerPickResolve: true,
+                  cesiumCartesian2Ctor: Cesium.Cartesian2,
+                })
+                .catch(() => null)
+            : null;
+
+          if (outputCtx) {
             try {
               pngBlob = await captureCanvasPngBlob(outputCanvas);
             } catch {
@@ -4674,44 +4689,31 @@ let cameraPathRemove: (() => void) | null = null;
           });
           stats.frameFileNames.push(p.fileName);
 
-          // Capture matching 16-bit grayscale metric Z-depth PNG directly from Cesium's resolved depth buffer
-          if (depthCaptureSession) {
-            try {
-              const depthCapture = await depthCaptureSession.captureFrame(
-                viewer,
-                targetW,
-                targetH,
-                depthUnitScaleFactor,
-                {
-                  triggerPickResolve: true,
-                  cesiumCartesian2Ctor: Cesium.Cartesian2,
-                }
-              );
-              if (depthCapture) {
-                const depthPath = depthFilePathForFrame(p.fileName);
-                zipEntries.push({
-                  name: depthPath,
-                  data: depthCapture.pngBytes,
-                });
-                stats.depthFileNamesByFrame.set(p.fileName, depthPath);
-                stats.depthCapturedCount++;
-                stats.depthSources.add(depthCapture.depthSource);
-                if (
-                  depthCapture.minDepthMeters !== null &&
-                  depthCapture.minDepthMeters < stats.depthMinMeters
-                ) {
-                  stats.depthMinMeters = depthCapture.minDepthMeters;
-                }
-                if (
-                  depthCapture.maxDepthMeters !== null &&
-                  depthCapture.maxDepthMeters > stats.depthMaxMeters
-                ) {
-                  stats.depthMaxMeters = depthCapture.maxDepthMeters;
-                }
-                stats.depthClippedPixels += depthCapture.clippedPixelCount;
+          // Await matching 16-bit grayscale metric Z-depth PNG encoded from this frame's GPU depth readback
+          if (depthCapturePromise) {
+            const depthCapture = await depthCapturePromise;
+            if (depthCapture) {
+              const depthPath = depthFilePathForFrame(p.fileName);
+              zipEntries.push({
+                name: depthPath,
+                data: depthCapture.pngBytes,
+              });
+              stats.depthFileNamesByFrame.set(p.fileName, depthPath);
+              stats.depthCapturedCount++;
+              stats.depthSources.add(depthCapture.depthSource);
+              if (
+                depthCapture.minDepthMeters !== null &&
+                depthCapture.minDepthMeters < stats.depthMinMeters
+              ) {
+                stats.depthMinMeters = depthCapture.minDepthMeters;
               }
-            } catch {
-              // Keep bundle resilient; missing depth frames are omitted from transforms.json and logged honestly
+              if (
+                depthCapture.maxDepthMeters !== null &&
+                depthCapture.maxDepthMeters > stats.depthMaxMeters
+              ) {
+                stats.depthMaxMeters = depthCapture.maxDepthMeters;
+              }
+              stats.depthClippedPixels += depthCapture.clippedPixelCount;
             }
           }
         }
