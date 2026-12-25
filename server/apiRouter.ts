@@ -21,6 +21,23 @@ import {
   runCopilotTurn,
   runWebSearch,
 } from './copilotService.ts';
+import {
+  ALLOWED_MRMS_LAYERS,
+  checkMrmsProductAvailability,
+  fetchHailSwathData,
+  fetchMrmsSwathTile,
+  fetchOsmBuildingFootprints,
+  isValidIsoDate,
+  shiftIsoDate,
+  type HailBBox,
+  type MrmsSwathLayer,
+  type StormHazardFilter,
+} from './hailService.ts';
+import {
+  fetchLocalWaybackCatalog,
+  fetchUsgsOrthoTile,
+  fetchWaybackTile,
+} from './imageryService.ts';
 
 interface ReverseGeocodePayload {
   city: string | null;
@@ -525,6 +542,258 @@ export async function handleApiRequest(req: IncomingMessage, res: ServerResponse
       'Content-Type': tile.contentType,
       'Cache-Control': tile.isPlaceholder ? 'no-store' : 'public, max-age=300',
       'X-Weather-Tile-Source': tile.isPlaceholder ? 'placeholder' : 'openweathermap',
+    });
+    res.end(tile.buffer);
+    return true;
+  }
+
+  // 9b. Live & Historical NOAA/IEM Hail Reports + NWS Hail Swath Polygons + NEXRAD Cells
+  if (url.startsWith('/api/hail/events') && req.method === 'GET') {
+    try {
+      const u = new URL(url, 'http://localhost');
+      const todayIso = new Date().toISOString().slice(0, 10);
+      const startParam = (u.searchParams.get('startDate') || shiftIsoDate(todayIso, -7)).trim();
+      const endParam = (u.searchParams.get('endDate') || todayIso).trim();
+      if (!isValidIsoDate(startParam) || !isValidIsoDate(endParam)) {
+        sendJson(res, 400, { error: 'Valid YYYY-MM-DD startDate and endDate parameters are required.' });
+        return true;
+      }
+
+      const minHailRaw = Number(u.searchParams.get('minHailInches') ?? 1.0);
+      const minHailInches = Number.isFinite(minHailRaw) ? Math.max(0.25, Math.min(6.0, minHailRaw)) : 1.0;
+      const minWindRaw = Number(u.searchParams.get('minWindMph') ?? 58);
+      const minWindMph = Number.isFinite(minWindRaw) ? Math.max(40, Math.min(150, minWindRaw)) : 58;
+      const hazardRaw = (u.searchParams.get('hazard') || 'all').trim().toLowerCase();
+      const hazard: StormHazardFilter =
+        hazardRaw === 'hail' || hazardRaw === 'wind' || hazardRaw === 'all' ? hazardRaw : 'all';
+      const includeLiveNexrad = u.searchParams.get('includeLiveNexrad') === '1';
+
+      let bbox: HailBBox | null = null;
+      const wRaw = u.searchParams.get('west');
+      const sRaw = u.searchParams.get('south');
+      const eRaw = u.searchParams.get('east');
+      const nRaw = u.searchParams.get('north');
+      if (wRaw !== null && sRaw !== null && eRaw !== null && nRaw !== null) {
+        const west = Number(wRaw);
+        const south = Number(sRaw);
+        const east = Number(eRaw);
+        const north = Number(nRaw);
+        if (
+          !Number.isFinite(west) ||
+          !Number.isFinite(south) ||
+          !Number.isFinite(east) ||
+          !Number.isFinite(north) ||
+          south < -90 ||
+          north > 90 ||
+          west < -180 ||
+          east > 180
+        ) {
+          sendJson(res, 400, { error: 'Invalid numeric bbox bounds.' });
+          return true;
+        }
+        bbox = {
+          west: Math.min(west, east),
+          south: Math.min(south, north),
+          east: Math.max(west, east),
+          north: Math.max(south, north),
+        };
+      }
+
+      const data = await fetchHailSwathData({
+        startDate: startParam,
+        endDate: endParam,
+        minHailInches,
+        minWindMph,
+        hazard,
+        bbox,
+        includeLiveNexrad,
+      });
+      sendJson(res, 200, data);
+      return true;
+    } catch (err: any) {
+      console.warn('API /api/hail/events error:', err?.message || err);
+      sendJson(res, 503, { error: err?.message || 'Storm swath data providers temporarily unavailable.' });
+      return true;
+    }
+  }
+
+  // 9b-2. MRMS Product Availability & Timestamp Resolution Probe
+  if (url.startsWith('/api/hail/mrms-status') && req.method === 'GET') {
+    try {
+      const u = new URL(url, 'http://localhost');
+      const layer = (u.searchParams.get('layer') || '').trim() as MrmsSwathLayer;
+      if (!ALLOWED_MRMS_LAYERS.has(layer)) {
+        sendJson(res, 400, { error: 'Unsupported MRMS product layer. Allowed: mrms_lcref, mrms_p24h.' });
+        return true;
+      }
+      const tsParam = u.searchParams.get('ts');
+      const latRaw = u.searchParams.get('lat');
+      const lonRaw = u.searchParams.get('lon');
+      const lat = latRaw !== null && Number.isFinite(Number(latRaw)) ? Number(latRaw) : 35.0;
+      const lon = lonRaw !== null && Number.isFinite(Number(lonRaw)) ? Number(lonRaw) : -90.0;
+
+      const status = await checkMrmsProductAvailability(layer, tsParam, lat, lon);
+      sendJson(res, status.valid ? 200 : 400, status);
+      return true;
+    } catch (err: any) {
+      sendJson(res, 503, { error: err?.message || 'MRMS availability probe failed.' });
+      return true;
+    }
+  }
+
+  // 9c. IEM MRMS Radar Reflectivity / 24h Accumulated Precipitation Raster Tile Proxy
+  const mrmsTileMatch = url
+    .split('?')[0]
+    .match(/^\/api\/hail\/mesh-tile\/([a-z0-9_]+)\/(\d+)\/(\d+)\/(\d+)\.png$/);
+  if (mrmsTileMatch && req.method === 'GET') {
+    const layer = mrmsTileMatch[1] as MrmsSwathLayer;
+    const z = parseInt(mrmsTileMatch[2], 10);
+    const x = parseInt(mrmsTileMatch[3], 10);
+    const y = parseInt(mrmsTileMatch[4], 10);
+
+    if (!ALLOWED_MRMS_LAYERS.has(layer)) {
+      sendJson(res, 400, { error: 'Unsupported MRMS raster tile layer.' });
+      return true;
+    }
+    const maxIndex = Math.pow(2, z) - 1;
+    if (z < 0 || z > 12 || x < 0 || y < 0 || x > maxIndex || y > maxIndex) {
+      sendJson(res, 400, { error: 'MRMS tile coordinates out of range.' });
+      return true;
+    }
+
+    const u = new URL(url, 'http://localhost');
+    const tsParam = u.searchParams.get('ts');
+    const tile = await fetchMrmsSwathTile(layer, z, x, y, tsParam);
+    if (tile.statusCode === 400) {
+      sendJson(res, 400, {
+        error: tile.unavailableReason || 'Invalid MRMS calendar date or timestamp.',
+        product: tile.product,
+      });
+      return true;
+    }
+
+    const headers: Record<string, string> = {
+      'Content-Type': tile.contentType,
+      'Cache-Control': tile.isPlaceholder ? 'no-store' : 'public, max-age=300',
+      'X-MRMS-Product': tile.product,
+      'X-MRMS-Requested-Timestamp': tile.requestedUtc || 'live',
+      'X-MRMS-Resolved-Timestamp': tile.resolvedUtc || 'live',
+      'X-MRMS-Tile-Source': tile.isPlaceholder ? 'unavailable' : 'iem-mrms',
+    };
+    if (tile.unavailableReason) {
+      headers['X-MRMS-Unavailable-Reason'] = tile.unavailableReason.slice(0, 180);
+    }
+    res.writeHead(200, headers);
+    res.end(tile.buffer);
+    return true;
+  }
+
+  // 9d. OpenStreetMap Building Footprints Proxy (Overpass API with multi-mirror failover)
+  if (url.startsWith('/api/hail/buildings') && req.method === 'GET') {
+    try {
+      const u = new URL(url, 'http://localhost');
+      const south = Number(u.searchParams.get('south'));
+      const west = Number(u.searchParams.get('west'));
+      const north = Number(u.searchParams.get('north'));
+      const east = Number(u.searchParams.get('east'));
+      if (
+        !Number.isFinite(south) ||
+        !Number.isFinite(west) ||
+        !Number.isFinite(north) ||
+        !Number.isFinite(east) ||
+        south < -85 ||
+        north > 85 ||
+        west < -180 ||
+        east > 180
+      ) {
+        sendJson(res, 400, { error: 'Valid numeric south, west, north, east bounds are required.' });
+        return true;
+      }
+
+      const result = await fetchOsmBuildingFootprints({ south, west, north, east });
+      sendJson(res, 200, result);
+      return true;
+    } catch (err: any) {
+      const msg = String(err?.message || 'OSM building query failed.');
+      const isClientErr = msg.includes('Zoom in') || msg.includes('too small');
+      sendJson(res, isClientErr ? 400 : 503, { error: msg });
+      return true;
+    }
+  }
+
+  // 9e. Stage 2: Esri World Imagery Wayback Local Pre/Post Aerial Catalog
+  if (url.startsWith('/api/imagery/wayback/catalog') && req.method === 'GET') {
+    try {
+      const u = new URL(url, 'http://localhost');
+      const lat = Number(u.searchParams.get('lat'));
+      const lon = Number(u.searchParams.get('lon'));
+      const stormDateRaw = (u.searchParams.get('stormDate') || '').trim();
+      const stormDate = stormDateRaw && isValidIsoDate(stormDateRaw) ? stormDateRaw : null;
+
+      if (!Number.isFinite(lat) || !Number.isFinite(lon) || lat < -85 || lat > 85 || lon < -180 || lon > 180) {
+        sendJson(res, 400, { error: 'Valid numeric lat (-85..85) and lon (-180..180) are required.' });
+        return true;
+      }
+
+      const catalog = await fetchLocalWaybackCatalog({ lat, lon, stormDate });
+      sendJson(res, 200, catalog);
+      return true;
+    } catch (err: any) {
+      console.warn('API /api/imagery/wayback/catalog error:', err?.message || err);
+      sendJson(res, 503, { error: err?.message || 'Historical aerial imagery catalog temporarily unavailable.' });
+      return true;
+    }
+  }
+
+  // 9f. Stage 2: Esri World Imagery Wayback High-Res Tile Proxy
+  const wbTileMatch = url
+    .split('?')[0]
+    .match(/^\/api\/imagery\/wayback\/tile\/(\d{1,8})\/(\d+)\/(\d+)\/(\d+)\.(?:jpg|png)$/);
+  if (wbTileMatch && req.method === 'GET') {
+    try {
+      const releaseId = wbTileMatch[1];
+      const z = parseInt(wbTileMatch[2], 10);
+      const x = parseInt(wbTileMatch[3], 10);
+      const y = parseInt(wbTileMatch[4], 10);
+
+      const maxIndex = Math.pow(2, z) - 1;
+      if (z < 0 || z > 20 || x < 0 || y < 0 || x > maxIndex || y > maxIndex) {
+        sendJson(res, 400, { error: 'Wayback tile coordinates out of range.' });
+        return true;
+      }
+
+      const tile = await fetchWaybackTile(releaseId, z, x, y);
+      res.writeHead(200, {
+        'Content-Type': tile.contentType,
+        'Cache-Control': tile.isPlaceholder ? 'no-store' : 'public, max-age=3600',
+        'X-Imagery-Tile-Source': tile.isPlaceholder ? 'placeholder' : 'esri-wayback',
+      });
+      res.end(tile.buffer);
+      return true;
+    } catch (err: any) {
+      sendJson(res, 400, { error: err?.message || 'Invalid Wayback imagery tile request.' });
+      return true;
+    }
+  }
+
+  // 9g. Stage 2: USGS The National Map High-Res Ortho Tile Proxy
+  const usgsTileMatch = url
+    .split('?')[0]
+    .match(/^\/api\/imagery\/usgs\/tile\/(\d+)\/(\d+)\/(\d+)\.(?:jpg|png)$/);
+  if (usgsTileMatch && req.method === 'GET') {
+    const z = parseInt(usgsTileMatch[1], 10);
+    const x = parseInt(usgsTileMatch[2], 10);
+    const y = parseInt(usgsTileMatch[3], 10);
+    const maxIndex = Math.pow(2, z) - 1;
+    if (z < 0 || z > 19 || x < 0 || y < 0 || x > maxIndex || y > maxIndex) {
+      sendJson(res, 400, { error: 'USGS tile coordinates out of range.' });
+      return true;
+    }
+    const tile = await fetchUsgsOrthoTile(z, x, y);
+    res.writeHead(200, {
+      'Content-Type': tile.contentType,
+      'Cache-Control': tile.isPlaceholder ? 'no-store' : 'public, max-age=3600',
+      'X-Imagery-Tile-Source': tile.isPlaceholder ? 'placeholder' : 'usgs-ortho',
     });
     res.end(tile.buffer);
     return true;

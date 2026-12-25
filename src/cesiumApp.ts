@@ -79,6 +79,42 @@ import {
   type MetricDepthSource,
 } from './depthMapExport';
 import {
+  buildRoofTargetQueueGeoJson,
+  clampRoofQueryBBox,
+  classifyHailSeverity,
+  classifyRoofsAgainstHail,
+  computeAutoSnappedGeoBoxForRoof,
+  haversineDistanceMeters,
+  isStrictIsoDate,
+  MRMS_PRODUCT_SPECS,
+  resolveMrmsTimestampForProduct,
+  selectRoofsForBatchQueue,
+  type AutoSnappedGeoBoxSpec,
+  type BuildingHeightSource,
+  type ClassifiedRoofFootprint,
+  type HailGeoBBox,
+  type HailSwathPayload,
+  type MrmsOverlayMode,
+  type MrmsProductKey,
+  type OsmRoofFootprint,
+  type StormHazardMode,
+  type WarningOverlayMode,
+} from './hailSwath';
+import {
+  buildInspectionPlanGeoJson,
+  buildInspectionWaypointsCsv,
+  computeBBoxTileGrid,
+  computeBeforeAfterRoofDelta,
+  computeRoofGsd,
+  DRONE_SENSOR_PRESETS,
+  generateRoofInspectionPlan,
+  type DroneSensorId,
+  type InspectionPattern,
+  type LocalWaybackReleaseClient,
+  type RoofInspectionPlan,
+  type WaybackCatalogClientResponse,
+} from './roofCapturePlanner';
+import {
   buildFlightExport,
   isFlightCameraPathDocument,
   isFlightTrajectoryDocument,
@@ -599,6 +635,63 @@ let cameraPathRemove: (() => void) | null = null;
   let geoBoxIncludeHeldOut = false;
   let isCapturingGeoBox = false;
   let geoBoxCaptureCancelled = false;
+
+  // Stage 1: Live NOAA/IEM Hail Swath, Independent Warning/MRMS Overlays & OSM Roof Auto-Snap State
+  let hailSwathData: HailSwathPayload | null = null;
+  let hailSwathEntities: any[] = [];
+  let osmRoofEntities: any[] = [];
+  let loadedOsmRoofs: ClassifiedRoofFootprint[] = [];
+  let roofTargetQueue: ClassifiedRoofFootprint[] = [];
+  let roofTargetQueueIndex = -1;
+  let activeSnappedRoofId: string | null = null;
+  let osmRoofClickHandler: any = null;
+  let warningOverlayMode: WarningOverlayMode = 'outline';
+  let selectedSwathId: string | null = null;
+  let activeMrmsOverlayMode: MrmsOverlayMode = 'off';
+  let mrmsOverlayOpacity = 0.55;
+  let mrmsImageryLayer: any = null;
+  let mrmsAvailabilityGeneration = 0;
+  let lastMrmsStatus: {
+    available: boolean;
+    requestedUtc: string | null;
+    resolvedUtc: string | null;
+    unavailableReason: string | null;
+  } | null = null;
+  let lastOsmQueryMeta: {
+    bbox: HailGeoBBox;
+    queriedAreaSqKm: number;
+    queriedWidthMeters: number;
+    queriedHeightMeters: number;
+    loadedCount: number;
+    totalWaysReturned: number;
+    capLimit: number;
+    truncated: boolean;
+    mirror: string;
+    durationMs: number;
+  } | null = null;
+  let lastOsmQueryBBox: HailGeoBBox | null = null;
+  let snappedGeoBoxByRoofId: Record<string, AutoSnappedGeoBoxSpec> = {};
+  let isScanningHail = false;
+  let isLoadingOsmRoofs = false;
+
+  // Stage 2: High-Res Pre/Post Aerial Imagery, 3D Split-Swipe & Roof Capture Planner State
+  let stage2WaybackCatalog: WaybackCatalogClientResponse | null = null;
+  let stage2BeforeLayer: any = null;
+  let stage2AfterLayer: any = null;
+  let stage2UsgsLayer: any = null;
+  let stage2ImageryMode: 'off' | 'before' | 'after' | 'split' | 'usgs' = 'off';
+  let stage2SplitPosition = 0.5;
+  let stage2PausedGoogle3D = false;
+  let stage2InspectionEntities: any[] = [];
+  let stage2GridVisible = false;
+  let stage2ActivePlan: RoofInspectionPlan | null = null;
+  let stage2BeforeCanvas: HTMLCanvasElement | null = null;
+  let stage2AfterCanvas: HTMLCanvasElement | null = null;
+  let stage2HeatmapCanvas: HTMLCanvasElement | null = null;
+  let stage2ShowHeatmap = true;
+  let stage2DiffWipeRatio = 0.5;
+  let isDiscoveringStage2Imagery = false;
+  let isExtractingStage2Diff = false;
 
   // Transparent Three.js WebGPU / WebGL2 Gaussian Splat Overlay Manager
   let splatOverlay: SplatOverlayManager | null = null;
@@ -2101,13 +2194,68 @@ let cameraPathRemove: (() => void) | null = null;
     return { x: boxX, y: boxY, width: boxW, height: boxH };
   }
 
+  interface CaptureOverlayStateSnapshot {
+    warningOverlayMode: WarningOverlayMode;
+    activeMrmsOverlayMode: MrmsOverlayMode;
+    mrmsLayerShow: boolean | null;
+    weatherLayerShow: boolean | null;
+    mapLabelsEnabled: boolean;
+    stage2ImageryMode: 'off' | 'before' | 'after' | 'split' | 'usgs';
+    geoBoxVisible: boolean | null;
+    entityStates: Array<{ ent: any; show: boolean }>;
+  }
+
   function getAllHelperEntities(): any[] {
     return [
       ...geoBoxEntities,
       ...geoBoxPreviewEntities,
       ...renderPathEntities,
       ...measureEntities,
+      ...hailSwathEntities,
+      ...osmRoofEntities,
+      ...stage2InspectionEntities,
     ];
+  }
+
+  function captureOverlayStateSnapshot(): CaptureOverlayStateSnapshot {
+    return {
+      warningOverlayMode,
+      activeMrmsOverlayMode,
+      mrmsLayerShow: mrmsImageryLayer ? mrmsImageryLayer.show !== false : null,
+      weatherLayerShow: weatherImageryLayer ? weatherImageryLayer.show !== false : null,
+      mapLabelsEnabled,
+      stage2ImageryMode,
+      geoBoxVisible: geoBox ? geoBox.visible : null,
+      entityStates: getAllHelperEntities().map((ent) => ({ ent, show: ent.show !== false })),
+    };
+  }
+
+  function restoreOverlayStateSnapshot(snapshot: CaptureOverlayStateSnapshot | null): void {
+    if (!snapshot) return;
+    warningOverlayMode = snapshot.warningOverlayMode;
+    activeMrmsOverlayMode = snapshot.activeMrmsOverlayMode;
+    mapLabelsEnabled = snapshot.mapLabelsEnabled;
+    if (geoBox && snapshot.geoBoxVisible !== null) {
+      geoBox.visible = snapshot.geoBoxVisible;
+    }
+    for (const { ent, show } of snapshot.entityStates) {
+      if (ent) ent.show = show;
+    }
+    setMapLabelsTemporarilyHidden(false);
+    if (mrmsImageryLayer && snapshot.mrmsLayerShow !== null) {
+      mrmsImageryLayer.show = snapshot.mrmsLayerShow && activeMrmsOverlayMode !== 'off';
+    }
+    if (weatherImageryLayer && snapshot.weatherLayerShow !== null) {
+      weatherImageryLayer.show = snapshot.weatherLayerShow && activeWeatherLayer !== 'off';
+    }
+    if (hailSwathData) {
+      renderHailSwathEntities(hailSwathData);
+    }
+    if (loadedOsmRoofs.length > 0) {
+      renderOsmRoofFootprints();
+    }
+    refreshGeoBoxGraphics();
+    renderLoadedPathOverlay();
   }
 
   function hideAllHelperGraphicsForCleanRender(): void {
@@ -2132,6 +2280,21 @@ let cameraPathRemove: (() => void) | null = null;
     if (mapLabelsImageryLayer && mapLabelsImageryLayer.show !== false) {
       visibleCount += 1;
     }
+    if (mrmsImageryLayer && mrmsImageryLayer.show !== false) {
+      visibleCount += 1;
+    }
+    if (weatherImageryLayer && weatherImageryLayer.show !== false) {
+      visibleCount += 1;
+    }
+    if (stage2BeforeLayer && stage2BeforeLayer.show !== false) {
+      visibleCount += 1;
+    }
+    if (stage2AfterLayer && stage2AfterLayer.show !== false) {
+      visibleCount += 1;
+    }
+    if (stage2UsgsLayer && stage2UsgsLayer.show !== false) {
+      visibleCount += 1;
+    }
     return visibleCount;
   }
 
@@ -2154,9 +2317,9 @@ let cameraPathRemove: (() => void) | null = null;
     renderPathCancelled = false;
     clearRenderZipParts();
 
-    const savedHelperEntityStates: Array<{ ent: any; show: boolean }> = cleanRender
-      ? getAllHelperEntities().map((ent) => ({ ent, show: ent.show !== false }))
-      : [];
+    const savedOverlaySnapshot: CaptureOverlayStateSnapshot | null = cleanRender
+      ? captureOverlayStateSnapshot()
+      : null;
     updateRenderPathButtons();
     setFlightMode('explore');
 
@@ -2524,12 +2687,7 @@ let cameraPathRemove: (() => void) | null = null;
       restoreCaptureGoogleTilesetCache(googleCacheSnapshot);
       cleanRenderActive = false;
       if (cleanRender) {
-        for (const { ent, show } of savedHelperEntityStates) {
-          ent.show = show;
-        }
-        setMapLabelsTemporarilyHidden(false);
-        refreshGeoBoxGraphics();
-        renderLoadedPathOverlay();
+        restoreOverlayStateSnapshot(savedOverlaySnapshot);
       }
 
       viewer.dataSourceDisplay?.update?.(viewer.clock.currentTime);
@@ -3048,6 +3206,7 @@ let cameraPathRemove: (() => void) | null = null;
         btnVis.setAttribute('data-active', 'true');
       }
       syncBoxShapeBarVisibility();
+      syncStage2RoofCaptureUI();
       return;
     }
 
@@ -3085,6 +3244,7 @@ let cameraPathRemove: (() => void) | null = null;
       btnVis.setAttribute('data-active', String(geoBox.visible));
     }
     syncBoxShapeBarVisibility();
+    syncStage2RoofCaptureUI();
   }
 
   function syncBoxShapeBarVisibility(): void {
@@ -3603,6 +3763,2018 @@ let cameraPathRemove: (() => void) | null = null;
         },
       ],
     };
+  }
+
+  // ============================================================================
+  // Stage 1: Live NOAA/IEM Hail Swath + Independent Warning/MRMS + OSM Auto-Snap
+  // ============================================================================
+
+  function clearEntityArray(list: any[]): void {
+    if (!viewer) {
+      list.length = 0;
+      return;
+    }
+    for (const ent of list) {
+      try {
+        viewer.entities.remove(ent);
+      } catch {
+        // ignore if already removed
+      }
+    }
+    list.length = 0;
+  }
+
+  function formatHeightSourceBadge(
+    heightMeters: number,
+    source?: BuildingHeightSource,
+    levels?: number | null
+  ): string {
+    if (source === 'scene-3d-sampled') return `${heightMeters}m (3D sampled)`;
+    if (source === 'osm-height') return `${heightMeters}m (OSM height)`;
+    if (source === 'osm-levels') {
+      return `Est. ${heightMeters}m (${levels ?? '?'} levels)`;
+    }
+    return `Est. ${heightMeters}m (default)`;
+  }
+
+  function formatStormAssociationBadge(roof: ClassifiedRoofFootprint): string {
+    if (roof.stormAssociationType === 'warning-polygon') {
+      return `${roof.maxHailInches !== null ? `${roof.maxHailInches.toFixed(2)}" ` : ''}warning polygon`;
+    }
+    if (roof.stormAssociationType === 'report-proximity') {
+      const distStr =
+        roof.nearestReportMeters !== null ? ` (${roof.nearestReportMeters}m)` : '';
+      return `${roof.maxHailInches !== null ? `${roof.maxHailInches.toFixed(2)}" ` : ''}report proximity${distStr}`;
+    }
+    return 'Outside storm swath';
+  }
+
+  function renderMrmsMetaPanel(
+    mode: MrmsOverlayMode,
+    probeStatus?: {
+      checking?: boolean;
+      available?: boolean;
+      requestedUtc?: string | null;
+      resolvedUtc?: string | null;
+      snapped?: boolean;
+      unavailableReason?: string | null;
+    }
+  ): void {
+    const metaBox = el<HTMLElement>('hail-mrms-meta-box');
+    const productEl = el<HTMLElement>('hail-mrms-product-label');
+    const tsEl = el<HTMLElement>('hail-mrms-timestamps');
+    const legendEl = el<HTMLElement>('hail-mrms-legend');
+    const provEl = el<HTMLElement>('hail-mrms-provenance');
+    const unavailEl = el<HTMLElement>('hail-mrms-unavailable');
+
+    if (!metaBox) return;
+    if (mode === 'off') {
+      metaBox.classList.add('hidden');
+      if (unavailEl) {
+        unavailEl.classList.add('hidden');
+        unavailEl.textContent = '';
+      }
+      return;
+    }
+
+    const spec = MRMS_PRODUCT_SPECS[mode];
+    metaBox.classList.remove('hidden');
+
+    if (productEl) {
+      productEl.textContent = `${spec.fullName} (${spec.units})`;
+    }
+    if (provEl) {
+      provEl.textContent = spec.provenance;
+    }
+    if (legendEl) {
+      legendEl.textContent = '';
+      const unitPrefix = document.createElement('span');
+      unitPrefix.className = 'text-slate-400';
+      unitPrefix.textContent = `Legend (${spec.units}):`;
+      legendEl.appendChild(unitPrefix);
+      for (const stop of spec.legend) {
+        const item = document.createElement('span');
+        item.className = 'inline-flex items-center gap-1';
+        const swatch = document.createElement('span');
+        swatch.className = 'inline-block w-2.5 h-2 rounded-[2px]';
+        swatch.style.backgroundColor = stop.color;
+        const lbl = document.createElement('span');
+        lbl.textContent = stop.label;
+        item.appendChild(swatch);
+        item.appendChild(lbl);
+        legendEl.appendChild(item);
+      }
+    }
+
+    const reqText = probeStatus?.requestedUtc || 'live';
+    const dataText = probeStatus?.resolvedUtc || 'live';
+    if (tsEl) {
+      if (probeStatus?.checking) {
+        tsEl.textContent = `Req: ${reqText} · Checking ${dataText}…`;
+      } else if (probeStatus?.snapped && reqText !== dataText) {
+        tsEl.textContent = `Req: ${reqText} → Data: ${dataText}`;
+      } else {
+        tsEl.textContent = `Req: ${reqText} · Data: ${dataText}`;
+      }
+    }
+
+    if (unavailEl) {
+      if (probeStatus && probeStatus.checking !== true && probeStatus.available === false) {
+        unavailEl.classList.remove('hidden');
+        unavailEl.textContent = `MRMS imagery unavailable: ${probeStatus.unavailableReason || 'No archive imagery returned by IEM for this product/timestamp.'}`;
+      } else {
+        unavailEl.classList.add('hidden');
+        unavailEl.textContent = '';
+      }
+    }
+  }
+
+  function getActiveMrmsResolutionForMode(mode: MrmsProductKey): {
+    requestedUtc: string;
+    resolvedUtc: string;
+    resolvedTimestamp12: string | null;
+    snapped: boolean;
+    archiveEligible: boolean;
+    unavailableReason: string | null;
+  } {
+    const selectedSwath = hailSwathData?.swaths.find((s) => s.id === selectedSwathId) ?? null;
+    const requestedIso =
+      selectedSwath?.beginUtc ||
+      hailSwathData?.mrmsRequestedUtc ||
+      null;
+
+    if (!requestedIso) {
+      return {
+        requestedUtc: 'live',
+        resolvedUtc: 'live',
+        resolvedTimestamp12: null,
+        snapped: false,
+        archiveEligible: true,
+        unavailableReason: null,
+      };
+    }
+
+    const res = resolveMrmsTimestampForProduct(mode, requestedIso);
+    return {
+      requestedUtc: res.requestedUtc || requestedIso,
+      resolvedUtc: res.resolvedUtc || 'live',
+      resolvedTimestamp12: res.resolvedTimestamp12,
+      snapped: res.snapped,
+      archiveEligible: res.archiveEligible,
+      unavailableReason: res.unavailableReason,
+    };
+  }
+
+  function setMrmsOverlayLayer(mode: MrmsOverlayMode, silent = false): void {
+    activeMrmsOverlayMode = mode;
+    mrmsAvailabilityGeneration += 1;
+    const gen = mrmsAvailabilityGeneration;
+
+    if (viewer && mrmsImageryLayer) {
+      try {
+        viewer.imageryLayers.remove(mrmsImageryLayer, true);
+      } catch {
+        // ignore if already removed
+      }
+      mrmsImageryLayer = null;
+    }
+
+    document.querySelectorAll<HTMLButtonElement>('.hail-mrms-btn').forEach((btn) => {
+      btn.setAttribute('data-active', String(btn.dataset.mrmsMode === mode));
+    });
+
+    if (mode === 'off' || !viewer) {
+      lastMrmsStatus = null;
+      renderMrmsMetaPanel('off');
+      if (!silent) logEvent('MRMS raster overlay disabled.', 'info');
+      return;
+    }
+
+    const spec = MRMS_PRODUCT_SPECS[mode];
+    const resolved = getActiveMrmsResolutionForMode(mode);
+
+    if (!resolved.archiveEligible) {
+      lastMrmsStatus = {
+        available: false,
+        requestedUtc: resolved.requestedUtc,
+        resolvedUtc: resolved.resolvedUtc,
+        unavailableReason: resolved.unavailableReason,
+      };
+      renderMrmsMetaPanel(mode, {
+        checking: false,
+        available: false,
+        requestedUtc: resolved.requestedUtc,
+        resolvedUtc: resolved.resolvedUtc,
+        snapped: resolved.snapped,
+        unavailableReason: resolved.unavailableReason,
+      });
+      if (!silent) {
+        showToast(`MRMS ${spec.shortLabel} unavailable: ${resolved.unavailableReason}`, 'warn');
+        logEvent(`MRMS ${spec.shortLabel} unavailable: ${resolved.unavailableReason}`, 'warn');
+      }
+      return;
+    }
+
+    const tsParam = resolved.resolvedTimestamp12 || 'live';
+    const tsQuery = tsParam !== 'live' ? `?ts=${encodeURIComponent(tsParam)}` : '';
+    const provider = new Cesium.UrlTemplateImageryProvider({
+      url: `/api/hail/mesh-tile/${mode}/{z}/{x}/{y}.png${tsQuery}`,
+      maximumLevel: 12,
+      credit: `${spec.fullName} (${spec.units}) · NOAA NCEP / Iowa Environmental Mesonet`,
+    });
+    mrmsImageryLayer = viewer.imageryLayers.addImageryProvider(provider);
+    mrmsImageryLayer.alpha = mrmsOverlayOpacity;
+    mrmsImageryLayer.show = !mapLabelsTempHidden && !cleanRenderActive;
+
+    renderMrmsMetaPanel(mode, {
+      checking: true,
+      requestedUtc: resolved.requestedUtc,
+      resolvedUtc: resolved.resolvedUtc,
+      snapped: resolved.snapped,
+    });
+
+    // Probe actual IEM tile availability at current storm/camera location so missing imagery is surfaced explicitly
+    const selectedSwath = hailSwathData?.swaths.find((s) => s.id === selectedSwathId) ?? null;
+    const camCarto = viewer.camera.positionCartographic;
+    const probeLat =
+      selectedSwath?.center.lat ??
+      hailSwathData?.reports[0]?.lat ??
+      (camCarto ? Cesium.Math.toDegrees(camCarto.latitude) : 35.0);
+    const probeLon =
+      selectedSwath?.center.lon ??
+      hailSwathData?.reports[0]?.lon ??
+      (camCarto ? Cesium.Math.toDegrees(camCarto.longitude) : -90.0);
+
+    const statusQs = new URLSearchParams({
+      layer: mode,
+      ts: resolved.requestedUtc,
+      lat: probeLat.toFixed(4),
+      lon: probeLon.toFixed(4),
+    });
+
+    void fetch(`/api/hail/mrms-status?${statusQs.toString()}`)
+      .then((r) => r.json().then((body) => ({ ok: r.ok, body })))
+      .then(({ body }) => {
+        if (gen !== mrmsAvailabilityGeneration || activeMrmsOverlayMode !== mode) return;
+        const available = Boolean(body?.available);
+        lastMrmsStatus = {
+          available,
+          requestedUtc: body?.requestedUtc ?? resolved.requestedUtc,
+          resolvedUtc: body?.resolvedUtc ?? resolved.resolvedUtc,
+          unavailableReason: body?.unavailableReason ?? null,
+        };
+        renderMrmsMetaPanel(mode, {
+          checking: false,
+          available,
+          requestedUtc: lastMrmsStatus.requestedUtc,
+          resolvedUtc: lastMrmsStatus.resolvedUtc,
+          snapped: Boolean(body?.snapped ?? resolved.snapped),
+          unavailableReason: lastMrmsStatus.unavailableReason,
+        });
+        if (!available) {
+          logEvent(
+            `MRMS ${spec.shortLabel} imagery unavailable for ${lastMrmsStatus.resolvedUtc || tsParam}: ${lastMrmsStatus.unavailableReason || 'upstream missing'}`,
+            'warn'
+          );
+          if (!silent) {
+            showToast(
+              `MRMS ${spec.shortLabel} unavailable for ${lastMrmsStatus.resolvedUtc || tsParam}.`,
+              'warn'
+            );
+          }
+        }
+      })
+      .catch(() => {
+        if (gen !== mrmsAvailabilityGeneration || activeMrmsOverlayMode !== mode) return;
+        lastMrmsStatus = {
+          available: false,
+          requestedUtc: resolved.requestedUtc,
+          resolvedUtc: resolved.resolvedUtc,
+          unavailableReason: 'Could not verify IEM MRMS tile availability.',
+        };
+        renderMrmsMetaPanel(mode, {
+          checking: false,
+          available: false,
+          requestedUtc: resolved.requestedUtc,
+          resolvedUtc: resolved.resolvedUtc,
+          snapped: resolved.snapped,
+          unavailableReason: lastMrmsStatus.unavailableReason,
+        });
+      });
+
+    if (!silent) {
+      logEvent(
+        `Enabled ${spec.fullName} (${spec.units}) — req ${resolved.requestedUtc}, data ${resolved.resolvedUtc}.`,
+        'ok'
+      );
+    }
+  }
+
+  function setWarningOverlayMode(mode: WarningOverlayMode, silent = false): void {
+    warningOverlayMode = mode;
+    document.querySelectorAll<HTMLButtonElement>('.hail-warning-mode-btn').forEach((btn) => {
+      btn.setAttribute('data-active', String(btn.dataset.warningMode === mode));
+    });
+    if (hailSwathData) {
+      renderHailSwathEntities(hailSwathData);
+    }
+    if (!silent) {
+      const label =
+        mode === 'off' ? 'Off' : mode === 'outline' ? 'Outline Only' : 'Subtle Fill';
+      logEvent(`Warning polygon overlay mode set to ${label}.`, 'info');
+    }
+  }
+
+  function selectSwathWarning(swathId: string | null, opts?: { flyTo?: boolean }): void {
+    selectedSwathId = swathId;
+    const tagEl = el<HTMLElement>('hail-selected-warning-tag');
+    const selected = hailSwathData?.swaths.find((s) => s.id === swathId) ?? null;
+    if (tagEl) {
+      tagEl.textContent = selected ? selected.label : 'No warning selected';
+    }
+    if (hailSwathData) {
+      renderHailSwathEntities(hailSwathData);
+      renderHailEventsList(hailSwathData);
+    }
+    if (activeMrmsOverlayMode !== 'off') {
+      setMrmsOverlayLayer(activeMrmsOverlayMode, true);
+    }
+    if (selected && opts?.flyTo) {
+      flyToHailTarget(selected.center.lat, selected.center.lon, 1500);
+      showToast(`Selected ${selected.label} — zoom in & click "Load OSM Roofs"`);
+    }
+  }
+
+  function renderOsmCoverageFeedback(state: {
+    loading?: boolean;
+    error?: string | null;
+  } = {}): void {
+    const box = el<HTMLElement>('osm-roofs-feedback');
+    const mainEl = el<HTMLElement>('osm-roofs-feedback-main');
+    const subEl = el<HTMLElement>('osm-roofs-feedback-sub');
+    const retryBtn = el<HTMLButtonElement>('btn-hail-retry-roofs');
+    if (!box || !mainEl || !subEl) return;
+
+    if (state.loading) {
+      box.classList.remove('hidden');
+      box.classList.remove('border', 'border-red-400/40', 'border-amber-400/40');
+      mainEl.className = 'text-sky-200';
+      mainEl.textContent = 'Loading OpenStreetMap building footprints in bounded neighborhood…';
+      subEl.textContent = 'Querying Overpass mirrors with bounded timeout and failover.';
+      if (retryBtn) retryBtn.classList.add('hidden');
+      return;
+    }
+
+    if (state.error) {
+      box.classList.remove('hidden');
+      box.classList.remove('border-amber-400/40');
+      box.classList.add('border', 'border-red-400/40');
+      mainEl.className = 'text-red-300';
+      mainEl.textContent = `OSM footprint load failed: ${state.error}`;
+      subEl.textContent = 'Click "Retry OSM Load" or zoom closer to query a smaller neighborhood.';
+      if (retryBtn) retryBtn.classList.remove('hidden');
+      return;
+    }
+
+    if (!lastOsmQueryMeta) {
+      box.classList.add('hidden');
+      if (retryBtn) retryBtn.classList.add('hidden');
+      return;
+    }
+
+    box.classList.remove('hidden');
+    box.classList.remove('border', 'border-red-400/40', 'border-amber-400/40');
+    if (retryBtn) retryBtn.classList.add('hidden');
+
+    const m = lastOsmQueryMeta;
+    const inSwathCount = loadedOsmRoofs.filter((r) => r.inHailSwath).length;
+    if (m.truncated) {
+      box.classList.add('border', 'border-amber-400/40');
+      mainEl.className = 'text-amber-200';
+      mainEl.textContent = `TRUNCATED: Loaded ${m.loadedCount} of ${m.totalWaysReturned} footprints (server cap ${m.capLimit}) · ${inSwathCount} in storm`;
+    } else {
+      mainEl.className = 'text-slate-200';
+      mainEl.textContent = `Loaded ${m.loadedCount} footprints (cap ${m.capLimit}, not truncated) · ${inSwathCount} in storm`;
+    }
+    subEl.textContent = `Queried ${m.queriedAreaSqKm.toFixed(2)} km² (${m.queriedWidthMeters}×${m.queriedHeightMeters}m) via ${m.mirror} (${m.durationMs}ms) · Batching uses loaded footprints only.`;
+  }
+
+  function syncRoofQueueUI(): void {
+    const batchSwathBtn = el<HTMLButtonElement>('btn-hail-batch-swath');
+    const batchAllBtn = el<HTMLButtonElement>('btn-hail-batch-all');
+    const queueActiveBtn = el<HTMLButtonElement>('btn-hail-queue-active');
+    const exportBtn = el<HTMLButtonElement>('btn-hail-export-queue');
+    const queueBar = el<HTMLElement>('hail-roof-queue-bar');
+    const queueTitle = el<HTMLElement>('hail-roof-queue-title');
+    const queueMeta = el<HTMLElement>('hail-roof-queue-meta');
+    const queueCounter = el<HTMLElement>('hail-roof-queue-counter');
+
+    const inSwathCount = loadedOsmRoofs.filter((r) => r.inHailSwath).length;
+    if (batchSwathBtn) {
+      batchSwathBtn.disabled = loadedOsmRoofs.length === 0;
+      batchSwathBtn.textContent = `Queue In-Swath (${inSwathCount})`;
+    }
+    if (batchAllBtn) {
+      batchAllBtn.disabled = loadedOsmRoofs.length === 0;
+      batchAllBtn.textContent = `Queue All Loaded (${loadedOsmRoofs.length})`;
+    }
+    if (queueActiveBtn) {
+      queueActiveBtn.disabled = !activeSnappedRoofId;
+    }
+    if (exportBtn) {
+      exportBtn.disabled = roofTargetQueue.length === 0;
+      exportBtn.textContent =
+        roofTargetQueue.length > 0 ? `Queue GeoJSON (${roofTargetQueue.length})` : 'Queue GeoJSON';
+    }
+
+    if (!queueBar) return;
+    if (loadedOsmRoofs.length === 0) {
+      queueBar.classList.add('hidden');
+      return;
+    }
+
+    queueBar.classList.remove('hidden');
+    const activeRoof =
+      loadedOsmRoofs.find((r) => r.id === activeSnappedRoofId) ??
+      (roofTargetQueueIndex >= 0 && roofTargetQueueIndex < roofTargetQueue.length
+        ? roofTargetQueue[roofTargetQueueIndex]
+        : null);
+
+    if (queueTitle) {
+      queueTitle.textContent = activeRoof
+        ? `${activeRoof.name} (OSM way/${activeRoof.osmId})`
+        : `${loadedOsmRoofs.length} OSM footprints loaded (${inSwathCount} in storm)`;
+    }
+    if (queueMeta) {
+      if (activeRoof) {
+        const snapped = snappedGeoBoxByRoofId[activeRoof.id];
+        const heightText = formatHeightSourceBadge(
+          snapped?.heightMeters ?? activeRoof.estimatedHeightMeters,
+          snapped?.heightSource ?? activeRoof.heightSource,
+          activeRoof.levels
+        );
+        const assocText = formatStormAssociationBadge(activeRoof);
+        queueMeta.textContent = `${activeRoof.areaSqMeters.toLocaleString()} m² · ${heightText} · ${assocText}`;
+      } else {
+        queueMeta.textContent = 'Click any roof polygon on the globe to auto-snap Geo-Box';
+      }
+    }
+    if (queueCounter) {
+      queueCounter.textContent =
+        roofTargetQueue.length > 0
+          ? `${Math.max(1, roofTargetQueueIndex + 1)}/${roofTargetQueue.length}`
+          : `0/${roofTargetQueue.length}`;
+    }
+  }
+
+  function sampleRoofElevationFromScene(roof: OsmRoofFootprint): {
+    groundMeters: number | null;
+    roofPeakMeters: number | null;
+  } {
+    if (!viewer?.scene || typeof viewer.scene.sampleHeight !== 'function') {
+      return { groundMeters: null, roofPeakMeters: null };
+    }
+    const sampleAt = (lon: number, lat: number): number | null => {
+      try {
+        const carto = Cesium.Cartographic.fromDegrees(lon, lat);
+        const h = viewer.scene.sampleHeight(carto, [
+          ...geoBoxEntities,
+          ...geoBoxPreviewEntities,
+          ...hailSwathEntities,
+          ...osmRoofEntities,
+        ]);
+        return typeof h === 'number' && Number.isFinite(h) && h > -500 && h < 9000 ? h : null;
+      } catch {
+        return null;
+      }
+    };
+
+    // Sample interior roof center + 4 padded exterior ground points
+    const centerH = sampleAt(roof.center.lon, roof.center.lat);
+    const padLat = 3.5 / 111_132.92;
+    const padLon = 3.5 / (111_412.84 * Math.max(0.2, Math.cos((roof.center.lat * Math.PI) / 180)));
+    const perimeterSamples = [
+      sampleAt(roof.center.lon, roof.bbox.south - padLat),
+      sampleAt(roof.center.lon, roof.bbox.north + padLat),
+      sampleAt(roof.bbox.west - padLon, roof.center.lat),
+      sampleAt(roof.bbox.east + padLon, roof.center.lat),
+    ].filter((v): v is number => v !== null);
+
+    // Also sample up to 4 roof ring vertices to find lowest ground/eave and highest peak
+    const vertexSamples: number[] = [];
+    const step = Math.max(1, Math.floor(roof.ring.length / 4));
+    for (let i = 0; i < roof.ring.length; i += step) {
+      const s = sampleAt(roof.ring[i][0], roof.ring[i][1]);
+      if (s !== null) vertexSamples.push(s);
+    }
+
+    const allGroundCandidates = perimeterSamples.length > 0 ? perimeterSamples : vertexSamples;
+    const groundMeters =
+      allGroundCandidates.length > 0 ? Math.min(...allGroundCandidates) : centerH;
+    const allPeakCandidates = [
+      ...(centerH !== null ? [centerH] : []),
+      ...vertexSamples,
+    ];
+    const roofPeakMeters = allPeakCandidates.length > 0 ? Math.max(...allPeakCandidates) : null;
+    return { groundMeters, roofPeakMeters };
+  }
+
+  function ensureOsmRoofClickHandler(): void {
+    if (!viewer?.scene?.canvas || osmRoofClickHandler) return;
+    osmRoofClickHandler = new Cesium.ScreenSpaceEventHandler(viewer.scene.canvas);
+    osmRoofClickHandler.setInputAction((click: any) => {
+      if (geoBoxDrawing || geoBoxDraggingCorner || measureMode !== 'off') return;
+      if (osmRoofEntities.length === 0 && hailSwathEntities.length === 0) return;
+
+      // Use drillPick so OSM roof polygons always take click priority over warning overlays
+      const picks =
+        typeof viewer.scene.drillPick === 'function'
+          ? viewer.scene.drillPick(click.position, 12)
+          : [viewer.scene.pick(click.position)].filter(Boolean);
+
+      for (const picked of picks) {
+        const ent = picked?.id;
+        if (ent && typeof ent._nodroneRoofId === 'string') {
+          const roof = loadedOsmRoofs.find((r) => r.id === ent._nodroneRoofId);
+          if (roof) {
+            const qIdx = roofTargetQueue.findIndex((r) => r.id === roof.id);
+            if (qIdx >= 0) roofTargetQueueIndex = qIdx;
+            autoSnapGeoBoxToRoof(roof, { flyTo: false });
+            return;
+          }
+        }
+      }
+
+      for (const picked of picks) {
+        const ent = picked?.id;
+        if (ent && typeof ent._nodroneSwathId === 'string' && hailSwathData) {
+          const swath = hailSwathData.swaths.find((s) => s.id === ent._nodroneSwathId);
+          if (swath) {
+            selectSwathWarning(swath.id, { flyTo: false });
+            showToast(
+              `Selected ${swath.label} (${swath.beginUtc.slice(0, 16).replace('T', ' ')}Z) — zoom in & click "Load OSM Roofs"`
+            );
+            return;
+          }
+        }
+      }
+    }, Cesium.ScreenSpaceEventType.LEFT_CLICK);
+  }
+
+  function renderOsmRoofFootprints(): void {
+    clearEntityArray(osmRoofEntities);
+    if (!viewer || loadedOsmRoofs.length === 0) {
+      syncRoofQueueUI();
+      return;
+    }
+
+    ensureOsmRoofClickHandler();
+    const shouldShow = !cleanRenderActive;
+
+    for (const roof of loadedOsmRoofs) {
+      const flatCoords: number[] = [];
+      for (const [lon, lat] of roof.ring) {
+        flatCoords.push(lon, lat);
+      }
+      if (flatCoords.length < 6) continue;
+
+      const isActive = roof.id === activeSnappedRoofId;
+      const inQueue = roofTargetQueue.some((q) => q.id === roof.id);
+      const severityHex =
+        roof.inHailSwath && roof.maxHailInches !== null
+          ? classifyHailSeverity(roof.maxHailInches).hex
+          : '#38bdf8';
+
+      const fillCss = isActive ? '#f3dc9f' : severityHex;
+      const fillAlpha = isActive ? 0.34 : roof.inHailSwath ? 0.18 : 0.10;
+      const outlineCss = isActive ? '#ffffff' : inQueue ? '#fde68a' : severityHex;
+
+      const positions = Cesium.Cartesian3.fromDegreesArray(flatCoords);
+      const ent = viewer.entities.add({
+        show: shouldShow,
+        polygon: {
+          hierarchy: positions,
+          material: Cesium.Color.fromCssColorString(fillCss).withAlpha(fillAlpha),
+          classificationType: Cesium.ClassificationType.BOTH,
+        },
+        polyline: {
+          positions,
+          clampToGround: true,
+          width: isActive ? 3.2 : 1.75,
+          material: Cesium.Color.fromCssColorString(outlineCss).withAlpha(isActive ? 0.98 : 0.88),
+        },
+      });
+      ent._nodroneRoofId = roof.id;
+      osmRoofEntities.push(ent);
+    }
+
+    syncRoofQueueUI();
+  }
+
+  function autoSnapGeoBoxToRoof(
+    roof: ClassifiedRoofFootprint,
+    opts?: { flyTo?: boolean }
+  ): void {
+    const { groundMeters, roofPeakMeters } = sampleRoofElevationFromScene(roof);
+    const snapped = computeAutoSnappedGeoBoxForRoof(roof, groundMeters, roofPeakMeters, 1.8);
+    snappedGeoBoxByRoofId[roof.id] = snapped;
+
+    geoBox = {
+      name: snapped.name,
+      south: snapped.south,
+      north: snapped.north,
+      west: snapped.west,
+      east: snapped.east,
+      surfaceBaseMeters: snapped.surfaceBaseMeters,
+      baseOffsetMeters: snapped.baseOffsetMeters,
+      heightMeters: snapped.heightMeters,
+      visible: true,
+    };
+    activeSnappedRoofId = roof.id;
+
+    // Sync selected storm warning highlight & export metadata to the clicked roof's matched warning
+    if (
+      roof.matchedStormId &&
+      hailSwathData?.swaths.some((s) => s.id === roof.matchedStormId) &&
+      selectedSwathId !== roof.matchedStormId
+    ) {
+      selectSwathWarning(roof.matchedStormId, { flyTo: false });
+    }
+
+    const nameInput = el<HTMLInputElement>('input-box-name');
+    if (nameInput) nameInput.value = geoBox.name;
+    const baseSlider = el<HTMLInputElement>('slider-box-base');
+    if (baseSlider) baseSlider.value = String(geoBox.baseOffsetMeters);
+    const heightSlider = el<HTMLInputElement>('slider-box-height');
+    if (heightSlider) heightSlider.value = String(geoBox.heightMeters);
+
+    refreshGeoBoxGraphics();
+    renderOsmRoofFootprints();
+
+    if (opts?.flyTo) {
+      frameGeoBox();
+    }
+
+    const m = computeGeoBoxMetrics(geoBox);
+    const heightTag = formatHeightSourceBadge(
+      snapped.heightMeters,
+      snapped.heightSource,
+      roof.levels
+    );
+    const assocTag = formatStormAssociationBadge(roof);
+    showToast(
+      `Geo-Box snapped to "${roof.name}" (way/${roof.osmId}) · ${m.widthMeters.toFixed(0)}×${m.depthMeters.toFixed(0)}m · ${heightTag}`
+    );
+    logEvent(
+      `Auto-snapped Geo-Box to OSM roof "${roof.name}" (way/${roof.osmId}, ${roof.areaSqMeters} m², ${m.widthMeters.toFixed(1)}×${m.depthMeters.toFixed(1)}×${m.heightMeters.toFixed(1)}m, ${heightTag}, ${assocTag}).`,
+      'ok'
+    );
+  }
+
+  function flyToHailTarget(lat: number, lon: number, altitudeMeters = 1350): void {
+    if (!viewer) return;
+    viewer.camera.flyTo({
+      destination: Cesium.Cartesian3.fromDegrees(lon, lat, altitudeMeters),
+      orientation: {
+        heading: Cesium.Math.toRadians(0),
+        pitch: Cesium.Math.toRadians(-58),
+        roll: 0,
+      },
+      duration: 1.4,
+    });
+  }
+
+  function renderHailEventsList(payload: HailSwathPayload): void {
+    const resultsBox = el<HTMLElement>('hail-results-box');
+    const epochSummary = el<HTMLElement>('hail-epoch-summary');
+    const listEl = el<HTMLElement>('hail-events-list');
+    const statusEl = el<HTMLElement>('hail-swath-status');
+
+    const peakHail = Math.max(
+      0,
+      ...payload.swaths.map((s) => s.maxHailInches),
+      ...payload.reports.map((r) => r.sizeInches)
+    );
+    const peakWind = Math.max(
+      0,
+      ...payload.swaths.map((s) => s.windTagMph || 0),
+      ...payload.reports.map((r) => r.windMph || 0)
+    );
+
+    if (statusEl) {
+      const peakParts: string[] = [];
+      if (peakHail > 0) peakParts.push(`${peakHail.toFixed(2)}" hail`);
+      if (peakWind > 0) peakParts.push(`${peakWind}mph wind`);
+      statusEl.textContent =
+        payload.swaths.length > 0 || payload.reports.length > 0
+          ? `${payload.swaths.length} warnings · ${payload.reports.length} reports${peakParts.length ? ` · peak ${peakParts.join(' / ')}` : ''}`
+          : `No storm reports in window`;
+    }
+
+    if (epochSummary) {
+      epochSummary.textContent = `Before ${payload.recommendedBeforeDate} → After ${payload.recommendedAfterDate}`;
+    }
+
+    if (!resultsBox || !listEl) return;
+    listEl.textContent = '';
+
+    const hasItems = payload.swaths.length > 0 || payload.reports.length > 0;
+    resultsBox.classList.toggle('hidden', !hasItems);
+    if (!hasItems) return;
+
+    const addRow = (
+      badgeText: string,
+      badgeHex: string,
+      title: string,
+      sub: string,
+      isSelected: boolean,
+      onClick: () => void
+    ) => {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = isSelected
+        ? 'w-full flex items-center justify-between gap-2 px-2 py-1 rounded bg-[#d4af63]/20 border border-[#d4af63]/50 text-left text-[10px] font-mono transition-colors cursor-pointer'
+        : 'w-full flex items-center justify-between gap-2 px-2 py-1 rounded bg-white/[0.04] hover:bg-white/[0.09] text-left text-[10px] font-mono transition-colors cursor-pointer';
+
+      const left = document.createElement('div');
+      left.className = 'flex items-center gap-1.5 min-w-0';
+
+      const dot = document.createElement('span');
+      dot.className = 'w-2 h-2 rounded-full shrink-0';
+      dot.style.backgroundColor = badgeHex;
+
+      const labelSpan = document.createElement('span');
+      labelSpan.className = 'text-slate-100 truncate';
+      labelSpan.textContent = title;
+
+      left.appendChild(dot);
+      left.appendChild(labelSpan);
+
+      const right = document.createElement('span');
+      right.className = 'text-slate-400 tabular-nums whitespace-nowrap shrink-0';
+      right.textContent = `${badgeText} · ${sub}`;
+
+      btn.appendChild(left);
+      btn.appendChild(right);
+      btn.addEventListener('click', onClick);
+      listEl.appendChild(btn);
+    };
+
+    for (const swath of payload.swaths.slice(0, 12)) {
+      const isWindOnly = swath.hazardType === 'wind' || swath.maxHailInches <= 0;
+      const badgeHex = isWindOnly ? '#38bdf8' : classifyHailSeverity(swath.maxHailInches).hex;
+      const badgeText = isWindOnly
+        ? `${swath.windTagMph || 60}mph`
+        : swath.windTagMph
+          ? `${swath.maxHailInches.toFixed(2)}"/${swath.windTagMph}mph`
+          : `${swath.maxHailInches.toFixed(2)}"`;
+      const dtLabel = swath.beginUtc.slice(5, 16).replace('T', ' ') + 'Z';
+      addRow(badgeText, badgeHex, swath.label, dtLabel, swath.id === selectedSwathId, () => {
+        selectSwathWarning(swath.id, { flyTo: true });
+      });
+    }
+
+    for (const rep of payload.reports.slice(0, 15)) {
+      const isTornado = rep.hazardType === 'tornado';
+      const isWind = rep.hazardType === 'wind';
+      const badgeHex = isTornado ? '#e879f9' : isWind ? '#38bdf8' : classifyHailSeverity(rep.sizeInches).hex;
+      const badgeText = isTornado
+        ? 'TOR'
+        : isWind
+          ? `${rep.windMph || 60}mph`
+          : `${rep.sizeInches.toFixed(2)}"`;
+      const place = [rep.city, rep.county, rep.state].filter(Boolean).join(', ') || 'Storm Report';
+      const dtLabel = rep.validUtc.slice(5, 16).replace('T', ' ') + 'Z';
+      addRow(badgeText, badgeHex, place, dtLabel, false, () => {
+        flyToHailTarget(rep.lat, rep.lon, 950);
+        showToast(`Flew to ${badgeText} report @ ${place} — click "Load OSM Roofs"`);
+      });
+    }
+  }
+
+  function renderHailSwathEntities(payload: HailSwathPayload): void {
+    clearEntityArray(hailSwathEntities);
+    if (!viewer) return;
+
+    ensureOsmRoofClickHandler();
+    const shouldShow = !cleanRenderActive;
+    const showWarnings = shouldShow && warningOverlayMode !== 'off';
+    const hasSelected = Boolean(selectedSwathId && payload.swaths.some((s) => s.id === selectedSwathId));
+
+    // 1. NWS Severe Hail & Wind Warning Polygons (Outline-Only default, selected distinguished)
+    if (warningOverlayMode !== 'off') {
+      for (const swath of payload.swaths) {
+        const isSelected = swath.id === selectedSwathId;
+        const isWindOnly = swath.hazardType === 'wind' || swath.maxHailInches <= 0;
+        const hex = isSelected
+          ? '#fde047'
+          : isWindOnly
+            ? '#38bdf8'
+            : classifyHailSeverity(swath.maxHailInches).hex;
+        const baseColor = Cesium.Color.fromCssColorString(hex);
+        const outlineAlpha = isSelected ? 0.98 : hasSelected ? 0.42 : 0.72;
+        const outlineWidth = isSelected ? 3.5 : hasSelected ? 1.5 : 2.0;
+        const fillAlpha =
+          warningOverlayMode === 'fill'
+            ? isSelected
+              ? 0.09
+              : hasSelected
+                ? 0.035
+                : 0.055
+            : 0;
+
+        for (const ring of swath.rings) {
+          const flat: number[] = [];
+          for (const [lon, lat] of ring) {
+            flat.push(lon, lat);
+          }
+          if (flat.length < 6) continue;
+          const positions = Cesium.Cartesian3.fromDegreesArray(flat);
+          const entConfig: any = {
+            show: showWarnings,
+            polyline: {
+              positions,
+              clampToGround: true,
+              width: outlineWidth,
+              material: baseColor.withAlpha(outlineAlpha),
+            },
+          };
+          if (warningOverlayMode === 'fill' && fillAlpha > 0) {
+            entConfig.polygon = {
+              hierarchy: positions,
+              material: baseColor.withAlpha(fillAlpha),
+              classificationType: Cesium.ClassificationType.BOTH,
+            };
+          }
+          const polyEnt = viewer.entities.add(entConfig);
+          polyEnt._nodroneSwathId = swath.id;
+          hailSwathEntities.push(polyEnt);
+        }
+
+        const tagLabel = isWindOnly
+          ? `${swath.windTagMph || 60}MPH WIND · ${swath.wfo || 'NWS'}`
+          : `${swath.maxHailInches.toFixed(2)}" HAIL${swath.windTagMph ? ` · ${swath.windTagMph}MPH` : ''} · ${swath.wfo || 'NWS'}`;
+        const labelEnt = viewer.entities.add({
+          show: showWarnings,
+          position: Cesium.Cartesian3.fromDegrees(swath.center.lon, swath.center.lat, 80),
+          label: {
+            text: isSelected ? `★ ${tagLabel}` : tagLabel,
+            font: isSelected
+              ? '700 11px ui-monospace, SFMono-Regular, Menlo, monospace'
+              : '600 9.5px ui-monospace, SFMono-Regular, Menlo, monospace',
+            fillColor: isSelected ? Cesium.Color.BLACK : Cesium.Color.WHITE.withAlpha(hasSelected ? 0.72 : 0.92),
+            outlineColor: isSelected ? Cesium.Color.WHITE : Cesium.Color.BLACK,
+            outlineWidth: isSelected ? 2 : 3,
+            style: Cesium.LabelStyle.FILL_AND_OUTLINE,
+            showBackground: true,
+            backgroundColor: isSelected
+              ? baseColor.withAlpha(0.92)
+              : baseColor.withAlpha(hasSelected ? 0.42 : 0.65),
+            backgroundPadding: new Cesium.Cartesian2(5, 3),
+            distanceDisplayCondition: new Cesium.DistanceDisplayCondition(450, 900_000),
+            disableDepthTestDistance: Number.POSITIVE_INFINITY,
+          },
+        });
+        labelEnt._nodroneSwathId = swath.id;
+        hailSwathEntities.push(labelEnt);
+      }
+    }
+
+    // 2. NOAA / IEM Point Hail, Wind Damage & Tornado Reports
+    for (const rep of payload.reports) {
+      const isTornado = rep.hazardType === 'tornado';
+      const isWind = rep.hazardType === 'wind';
+      const hex = isTornado ? '#e879f9' : isWind ? '#38bdf8' : classifyHailSeverity(rep.sizeInches).hex;
+      const col = Cesium.Color.fromCssColorString(hex);
+      const pxSize = isTornado ? 11 : isWind ? 8 : rep.sizeInches >= 2.0 ? 11 : rep.sizeInches >= 1.5 ? 9 : 7;
+      const shortVal = isTornado ? 'TOR' : isWind ? `${rep.windMph || 60}mph` : `${rep.sizeInches.toFixed(2)}"`;
+      const ptEnt = viewer.entities.add({
+        show: shouldShow,
+        position: Cesium.Cartesian3.fromDegrees(rep.lon, rep.lat, 35),
+        point: {
+          pixelSize: pxSize,
+          color: col,
+          outlineColor: Cesium.Color.BLACK,
+          outlineWidth: 2,
+          disableDepthTestDistance: Number.POSITIVE_INFINITY,
+        },
+        label: {
+          text: `${shortVal} · ${rep.city || rep.county || rep.state}`,
+          font: '600 10px ui-monospace, SFMono-Regular, Menlo, monospace',
+          fillColor: Cesium.Color.WHITE,
+          outlineColor: Cesium.Color.BLACK,
+          outlineWidth: 2,
+          style: Cesium.LabelStyle.FILL_AND_OUTLINE,
+          pixelOffset: new Cesium.Cartesian2(0, -14),
+          distanceDisplayCondition: new Cesium.DistanceDisplayCondition(0, 140_000),
+          disableDepthTestDistance: Number.POSITIVE_INFINITY,
+        },
+      });
+      hailSwathEntities.push(ptEnt);
+    }
+
+    // 3. Live NEXRAD Hail Storm Cells (when present)
+    for (const cell of payload.liveCells) {
+      const sev = classifyHailSeverity(Math.max(cell.maxSizeInches, 1.0));
+      const col = Cesium.Color.fromCssColorString(sev.hex);
+      const cellEnt = viewer.entities.add({
+        show: shouldShow,
+        position: Cesium.Cartesian3.fromDegrees(cell.lon, cell.lat, 120),
+        point: {
+          pixelSize: 10,
+          color: col,
+          outlineColor: Cesium.Color.WHITE,
+          outlineWidth: 2,
+          disableDepthTestDistance: Number.POSITIVE_INFINITY,
+        },
+        label: {
+          text: `LIVE ${cell.nexrad} ${cell.maxSizeInches.toFixed(2)}" (${cell.poshPct}% POSH)`,
+          font: '600 10px ui-monospace, SFMono-Regular, Menlo, monospace',
+          fillColor: Cesium.Color.WHITE,
+          outlineColor: Cesium.Color.BLACK,
+          outlineWidth: 2,
+          style: Cesium.LabelStyle.FILL_AND_OUTLINE,
+          pixelOffset: new Cesium.Cartesian2(0, -16),
+          distanceDisplayCondition: new Cesium.DistanceDisplayCondition(0, 350_000),
+          disableDepthTestDistance: Number.POSITIVE_INFINITY,
+        },
+      });
+      hailSwathEntities.push(cellEnt);
+    }
+  }
+
+  async function scanHailSwaths(): Promise<void> {
+    if (isScanningHail) return;
+    const startInput = el<HTMLInputElement>('input-hail-start');
+    const endInput = el<HTMLInputElement>('input-hail-end');
+    const minSelect = el<HTMLSelectElement>('select-hail-min');
+    const hazardSelect = el<HTMLSelectElement>('select-storm-hazard');
+    const scanBtn = el<HTMLButtonElement>('btn-hail-scan');
+    const statusEl = el<HTMLElement>('hail-swath-status');
+
+    const startDate = (startInput?.value || '2025-04-02').trim();
+    const endDate = (endInput?.value || '2025-04-03').trim();
+    if (!isStrictIsoDate(startDate) || !isStrictIsoDate(endDate)) {
+      showToast('Enter valid YYYY-MM-DD calendar dates for the storm window.', 'error');
+      return;
+    }
+    const minHail = Number(minSelect?.value || 1.0);
+    const hazard = (hazardSelect?.value || 'all') as StormHazardMode;
+
+    isScanningHail = true;
+    if (scanBtn) {
+      scanBtn.disabled = true;
+      scanBtn.textContent = 'Scanning…';
+    }
+    if (statusEl) statusEl.textContent = 'Querying NOAA/IEM storm feeds…';
+
+    try {
+      const todayIso = new Date().toISOString().slice(0, 10);
+      const includeLive = endDate >= todayIso;
+      const qs = new URLSearchParams({
+        startDate,
+        endDate,
+        minHailInches: String(minHail),
+        hazard,
+        ...(includeLive ? { includeLiveNexrad: '1' } : {}),
+      });
+      const resp = await fetch(`/api/hail/events?${qs.toString()}`);
+      const data = await resp.json();
+      if (!resp.ok) {
+        throw new Error(data?.error || `HTTP ${resp.status}`);
+      }
+
+      hailSwathData = data as HailSwathPayload;
+      selectedSwathId = hailSwathData.swaths[0]?.id ?? null;
+      const tagEl = el<HTMLElement>('hail-selected-warning-tag');
+      if (tagEl) {
+        tagEl.textContent = hailSwathData.swaths[0]?.label || 'No warning selected';
+      }
+
+      renderHailSwathEntities(hailSwathData);
+      renderHailEventsList(hailSwathData);
+
+      // Keep MRMS imagery strictly independent from warning overlays:
+      // only refresh MRMS if the user has already explicitly enabled an MRMS layer.
+      if (activeMrmsOverlayMode !== 'off') {
+        setMrmsOverlayLayer(activeMrmsOverlayMode, true);
+      }
+
+      // Re-classify any already-loaded OSM roofs against the new storm swaths
+      if (loadedOsmRoofs.length > 0) {
+        loadedOsmRoofs = classifyRoofsAgainstHail(
+          loadedOsmRoofs,
+          hailSwathData.swaths,
+          hailSwathData.reports,
+          { minHailInches: hailSwathData.minHailInches }
+        );
+        renderOsmRoofFootprints();
+        renderOsmCoverageFeedback();
+      }
+
+      const swCount = hailSwathData.swaths.length;
+      const repCount = hailSwathData.reports.length;
+      if (swCount === 0 && repCount === 0) {
+        showToast(`No severe storm reports found for ${startDate} → ${endDate}.`, 'warn');
+        logEvent(`Storm scan returned 0 events (${startDate}..${endDate}, ${hazard}).`, 'warn');
+      } else {
+        showToast(
+          `Loaded ${swCount} NWS warnings + ${repCount} NOAA/IEM reports (${hailSwathData.recommendedBeforeDate} → ${hailSwathData.recommendedAfterDate})`
+        );
+        logEvent(
+          `Storm scan loaded ${swCount} NWS warnings + ${repCount} reports (${hazard}) from ${hailSwathData.sources.join(', ')}.`,
+          'ok'
+        );
+
+        // Fly toward the nearest storm swath/report to the current camera if far away (>120 km)
+        if (viewer) {
+          const camCarto = viewer.camera.positionCartographic;
+          const camLat = camCarto ? Cesium.Math.toDegrees(camCarto.latitude) : 33.52;
+          const camLon = camCarto ? Cesium.Math.toDegrees(camCarto.longitude) : -86.81;
+
+          const candidates: Array<{ lat: number; lon: number; size: number }> = [
+            ...hailSwathData.swaths.map((s) => ({
+              lat: s.center.lat,
+              lon: s.center.lon,
+              size: s.maxHailInches,
+            })),
+            ...hailSwathData.reports.map((r) => ({
+              lat: r.lat,
+              lon: r.lon,
+              size: r.sizeInches,
+            })),
+          ];
+          if (candidates.length > 0) {
+            candidates.sort(
+              (a, b) =>
+                haversineDistanceMeters(camLat, camLon, a.lat, a.lon) -
+                haversineDistanceMeters(camLat, camLon, b.lat, b.lon)
+            );
+            const nearest = candidates[0];
+            const distM = haversineDistanceMeters(camLat, camLon, nearest.lat, nearest.lon);
+            if (distM > 120_000) {
+              flyToHailTarget(nearest.lat, nearest.lon, 12_000);
+            }
+          }
+        }
+      }
+    } catch (err: any) {
+      const msg = err?.message || 'Storm swath scan failed.';
+      if (statusEl) statusEl.textContent = 'Scan failed';
+      showToast(`Storm swath scan failed: ${msg}`, 'error');
+      logEvent(`Storm swath scan error: ${msg}`, 'error');
+    } finally {
+      isScanningHail = false;
+      if (scanBtn) {
+        scanBtn.disabled = false;
+        scanBtn.textContent = 'Scan Storm Swaths';
+      }
+    }
+  }
+
+  async function loadOsmRoofsInCurrentView(overrideBbox?: HailGeoBBox | null): Promise<void> {
+    if (!viewer || isLoadingOsmRoofs) return;
+    const loadBtn = el<HTMLButtonElement>('btn-hail-load-roofs');
+
+    let queryBbox: HailGeoBBox;
+    if (overrideBbox) {
+      queryBbox = overrideBbox;
+    } else {
+      const canvas = viewer.scene.canvas as HTMLCanvasElement;
+      const centerPx = new Cesium.Cartesian2(canvas.clientWidth * 0.5, canvas.clientHeight * 0.5);
+      const pickedCenter = pickGeoSurfacePoint(centerPx);
+      const camCarto = viewer.camera.positionCartographic;
+      const centerLat = pickedCenter?.lat ?? (camCarto ? Cesium.Math.toDegrees(camCarto.latitude) : 33.52);
+      const centerLon = pickedCenter?.lon ?? (camCarto ? Cesium.Math.toDegrees(camCarto.longitude) : -86.81);
+
+      let viewBbox: HailGeoBBox | null = null;
+      try {
+        const rect = viewer.camera.computeViewRectangle(viewer.scene.globe.ellipsoid);
+        if (rect) {
+          viewBbox = {
+            south: Cesium.Math.toDegrees(rect.south),
+            north: Cesium.Math.toDegrees(rect.north),
+            west: Cesium.Math.toDegrees(rect.west),
+            east: Cesium.Math.toDegrees(rect.east),
+          };
+        }
+      } catch {
+        viewBbox = null;
+      }
+
+      // Use a tight ~670 m neighborhood bbox to keep Overpass fast and reliable
+      queryBbox = clampRoofQueryBBox(centerLat, centerLon, viewBbox, 0.003);
+    }
+
+    lastOsmQueryBBox = queryBbox;
+    isLoadingOsmRoofs = true;
+    if (loadBtn) {
+      loadBtn.disabled = true;
+      loadBtn.textContent = 'Loading OSM…';
+    }
+    renderOsmCoverageFeedback({ loading: true });
+
+    try {
+      const qs = new URLSearchParams({
+        south: String(queryBbox.south),
+        west: String(queryBbox.west),
+        north: String(queryBbox.north),
+        east: String(queryBbox.east),
+      });
+      const resp = await fetch(`/api/hail/buildings?${qs.toString()}`);
+      const data = await resp.json();
+      if (!resp.ok) {
+        throw new Error(data?.error || `HTTP ${resp.status}`);
+      }
+
+      const rawRoofs: OsmRoofFootprint[] = Array.isArray(data?.roofs) ? data.roofs : [];
+      const minHail = Number(el<HTMLSelectElement>('select-hail-min')?.value || 1.0);
+      loadedOsmRoofs = classifyRoofsAgainstHail(
+        rawRoofs,
+        hailSwathData?.swaths ?? [],
+        hailSwathData?.reports ?? [],
+        { minHailInches: minHail }
+      );
+      roofTargetQueue = [];
+      roofTargetQueueIndex = -1;
+      activeSnappedRoofId = null;
+      snappedGeoBoxByRoofId = {};
+
+      lastOsmQueryMeta = {
+        bbox: data.bbox || queryBbox,
+        queriedAreaSqKm: Number(data.queriedAreaSqKm ?? 0),
+        queriedWidthMeters: Number(data.queriedWidthMeters ?? 0),
+        queriedHeightMeters: Number(data.queriedHeightMeters ?? 0),
+        loadedCount: Number(data.loadedCount ?? loadedOsmRoofs.length),
+        totalWaysReturned: Number(data.totalWaysReturned ?? loadedOsmRoofs.length),
+        capLimit: Number(data.capLimit ?? 350),
+        truncated: Boolean(data.truncated),
+        mirror: String(data.mirror || 'overpass'),
+        durationMs: Number(data.durationMs ?? 0),
+      };
+
+      renderOsmRoofFootprints();
+      renderOsmCoverageFeedback();
+
+      const inSwathCount = loadedOsmRoofs.filter((r) => r.inHailSwath).length;
+      if (loadedOsmRoofs.length === 0) {
+        showToast('No OSM building footprints found in this neighborhood. Pan over buildings and retry.', 'warn');
+      } else {
+        const truncNote = lastOsmQueryMeta.truncated
+          ? ` (truncated at ${lastOsmQueryMeta.capLimit} of ${lastOsmQueryMeta.totalWaysReturned})`
+          : '';
+        showToast(
+          `Loaded ${loadedOsmRoofs.length} OSM roofs (${inSwathCount} in storm)${truncNote} — click any roof to snap Geo-Box`
+        );
+        logEvent(
+          `Loaded ${loadedOsmRoofs.length}/${lastOsmQueryMeta.totalWaysReturned} OSM footprints (${inSwathCount} in storm, ${lastOsmQueryMeta.queriedAreaSqKm.toFixed(2)} km², truncated=${lastOsmQueryMeta.truncated}) via ${lastOsmQueryMeta.mirror} in ${lastOsmQueryMeta.durationMs}ms.`,
+          'ok'
+        );
+      }
+    } catch (err: any) {
+      const msg = err?.message || 'Failed to load OSM building footprints.';
+      renderOsmCoverageFeedback({ error: msg });
+      showToast(`OSM roof load failed: ${msg}`, 'error');
+      logEvent(`OSM roof footprint error: ${msg}`, 'error');
+    } finally {
+      isLoadingOsmRoofs = false;
+      if (loadBtn) {
+        loadBtn.disabled = false;
+        loadBtn.textContent = 'Load OSM Roofs';
+      }
+    }
+  }
+
+  function queueInSwathRoofs(): void {
+    if (loadedOsmRoofs.length === 0) return;
+    const selected = selectRoofsForBatchQueue(loadedOsmRoofs, 'in-swath');
+    roofTargetQueue = selected;
+    roofTargetQueueIndex = selected.length > 0 ? 0 : -1;
+
+    if (selected.length === 0) {
+      renderOsmRoofFootprints();
+      syncRoofQueueUI();
+      showToast(
+        '0 loaded footprints are inside an active storm warning or report radius. Queue remains empty — use "Queue All Loaded" if you want non-swath buildings.',
+        'warn'
+      );
+      logEvent('Queue In-Swath matched 0 loaded footprints; queue kept empty.', 'warn');
+      return;
+    }
+
+    autoSnapGeoBoxToRoof(selected[0], { flyTo: true });
+    showToast(
+      `Queued ${selected.length} in-swath roofs (from ${loadedOsmRoofs.length} loaded footprints) — use ◀ / ▶ to cycle`
+    );
+    syncRoofQueueUI();
+  }
+
+  function queueAllLoadedRoofs(): void {
+    if (loadedOsmRoofs.length === 0) return;
+    const selected = selectRoofsForBatchQueue(loadedOsmRoofs, 'all-loaded');
+    roofTargetQueue = selected;
+    roofTargetQueueIndex = selected.length > 0 ? 0 : -1;
+
+    if (selected[0]) {
+      autoSnapGeoBoxToRoof(selected[0], { flyTo: true });
+      showToast(
+        `Queued all ${selected.length} loaded OSM footprints in this neighborhood — use ◀ / ▶ to cycle`
+      );
+    }
+    syncRoofQueueUI();
+  }
+
+  function queueActiveSingleRoof(): void {
+    if (!activeSnappedRoofId || loadedOsmRoofs.length === 0) return;
+    const selected = selectRoofsForBatchQueue(loadedOsmRoofs, 'single', activeSnappedRoofId);
+    if (selected.length === 0) return;
+    roofTargetQueue = selected;
+    roofTargetQueueIndex = 0;
+    renderOsmRoofFootprints();
+    syncRoofQueueUI();
+    showToast(`Queued single roof "${selected[0].name}" (OSM way/${selected[0].osmId}) for GeoJSON export.`);
+    logEvent(`Queued single roof "${selected[0].name}" (OSM way/${selected[0].osmId}).`, 'ok');
+  }
+
+  function stepRoofTargetQueue(delta: number): void {
+    if (roofTargetQueue.length === 0) {
+      showToast('Queue is empty — click "Queue Active Roof", "Queue In-Swath", or "Queue All Loaded" first.', 'warn');
+      return;
+    }
+    roofTargetQueueIndex =
+      (roofTargetQueueIndex + delta + roofTargetQueue.length) % roofTargetQueue.length;
+    const roof = roofTargetQueue[roofTargetQueueIndex];
+    if (roof) {
+      autoSnapGeoBoxToRoof(roof, { flyTo: true });
+    }
+    syncRoofQueueUI();
+  }
+
+  function exportRoofTargetQueueGeoJson(): void {
+    if (roofTargetQueue.length === 0) {
+      showToast('Roof queue is empty. Queue a roof first before exporting GeoJSON.', 'warn');
+      return;
+    }
+    const selectedSwath = hailSwathData?.swaths.find((s) => s.id === selectedSwathId) ?? null;
+    const geoJson = buildRoofTargetQueueGeoJson(roofTargetQueue, {
+      startDate: hailSwathData?.startDate,
+      endDate: hailSwathData?.endDate,
+      beforeDate: hailSwathData?.recommendedBeforeDate,
+      afterDate: hailSwathData?.recommendedAfterDate,
+      minHailInches: hailSwathData?.minHailInches,
+      selectedStormId: selectedSwath?.id ?? null,
+      selectedStormSource: selectedSwath ? `IEM/NWS SBW (${selectedSwath.wfo || 'NWS'} #${selectedSwath.eventId})` : null,
+      selectedStormBeginUtc: selectedSwath?.beginUtc ?? null,
+      selectedStormEndUtc: selectedSwath?.endUtc ?? null,
+      selectedStormLabel: selectedSwath?.label ?? null,
+      sources: hailSwathData?.sources ?? [],
+      snappedGeoBoxByRoofId,
+    });
+    const blob = new Blob([JSON.stringify(geoJson, null, 2)], { type: 'application/geo+json' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    const singleIdSuffix =
+      roofTargetQueue.length === 1 ? `-way-${roofTargetQueue[0].osmId}` : `-${roofTargetQueue.length}`;
+    a.download = `nodrone-hail-roof-queue${singleIdSuffix}.geojson`;
+    a.click();
+    window.setTimeout(() => URL.revokeObjectURL(url), 5000);
+    showToast(`Exported ${roofTargetQueue.length} queued roof target(s) + snapped Geo-Box specs as GeoJSON.`);
+    logEvent(`Exported roof target GeoJSON (${a.download}, ${roofTargetQueue.length} feature(s)).`, 'ok');
+  }
+
+  async function stampHailBeforeAfterEpochs(): Promise<void> {
+    if (!hailSwathData) return;
+    const beforeDate = hailSwathData.recommendedBeforeDate;
+    const afterDate = hailSwathData.recommendedAfterDate;
+    const activeRoof = loadedOsmRoofs.find((r) => r.id === activeSnappedRoofId) ?? null;
+    const sitePrefix = activeRoof
+      ? `${activeRoof.name} (way/${activeRoof.osmId})`
+      : geoBox?.name || 'Hail Target';
+    const stormTag =
+      activeRoof?.matchedStormId ||
+      selectedSwathId ||
+      hailSwathData.swaths[0]?.id ||
+      hailSwathData.startDate;
+    await createNewSurveyEpoch({
+      capturedAt: beforeDate,
+      label: `${sitePrefix} · Pre-Storm Baseline [${stormTag}]`,
+      status: 'planned',
+    });
+    await createNewSurveyEpoch({
+      capturedAt: afterDate,
+      label: `${sitePrefix} · Post-Storm Hail (${hailSwathData.minHailInches.toFixed(2)}"+) [${stormTag}]`,
+      status: 'planned',
+    });
+    showToast(`Stamped planned Pre-Storm (${beforeDate}) & Post-Storm (${afterDate}) epochs in Survey Catalog.`);
+  }
+
+  function clearHailSwathAndRoofs(): void {
+    hailSwathData = null;
+    selectedSwathId = null;
+    loadedOsmRoofs = [];
+    roofTargetQueue = [];
+    roofTargetQueueIndex = -1;
+    activeSnappedRoofId = null;
+    lastOsmQueryMeta = null;
+    lastOsmQueryBBox = null;
+    snappedGeoBoxByRoofId = {};
+    clearEntityArray(hailSwathEntities);
+    clearEntityArray(osmRoofEntities);
+    setMrmsOverlayLayer('off', true);
+    const tagEl = el<HTMLElement>('hail-selected-warning-tag');
+    if (tagEl) tagEl.textContent = 'No warning selected';
+    const resultsBox = el<HTMLElement>('hail-results-box');
+    if (resultsBox) resultsBox.classList.add('hidden');
+    const listEl = el<HTMLElement>('hail-events-list');
+    if (listEl) listEl.textContent = '';
+    const statusEl = el<HTMLElement>('hail-swath-status');
+    if (statusEl) statusEl.textContent = 'NOAA/IEM + OSM Footprints';
+    renderOsmCoverageFeedback();
+    syncRoofQueueUI();
+    showToast('Cleared storm warnings, MRMS overlay, and OSM roof footprints.');
+  }
+
+  // ==========================================================================
+  // STAGE 2: HIGH-RES PRE/POST AERIAL IMAGERY, 3D SPLIT-SWIPE & ROOF CAPTURE
+  // ==========================================================================
+
+  function formatWaybackReleaseLabel(rel: LocalWaybackReleaseClient): string {
+    const dt = rel.captureDate || rel.releaseDate;
+    const gsdPart =
+      rel.resolutionMeters !== null && Number.isFinite(rel.resolutionMeters)
+        ? `${(rel.resolutionMeters * 100).toFixed(1)} cm/px`
+        : 'Ortho';
+    return `${dt} · ${gsdPart} · ${rel.sourceName}`;
+  }
+
+  function removeStage2ImageryLayers(): void {
+    if (!viewer) return;
+    if (stage2BeforeLayer) {
+      try {
+        viewer.imageryLayers.remove(stage2BeforeLayer, true);
+      } catch {
+        // ignore
+      }
+      stage2BeforeLayer = null;
+    }
+    if (stage2AfterLayer) {
+      try {
+        viewer.imageryLayers.remove(stage2AfterLayer, true);
+      } catch {
+        // ignore
+      }
+      stage2AfterLayer = null;
+    }
+    if (stage2UsgsLayer) {
+      try {
+        viewer.imageryLayers.remove(stage2UsgsLayer, true);
+      } catch {
+        // ignore
+      }
+      stage2UsgsLayer = null;
+    }
+    const splitBar = el<HTMLElement>('imagery-split-bar');
+    if (splitBar) splitBar.classList.add('hidden');
+
+    if (stage2PausedGoogle3D && google3DTileset) {
+      google3DTileset.show = google3DEnabled;
+      stage2PausedGoogle3D = false;
+    }
+  }
+
+  function updateStage2ImageryButtons(): void {
+    const hasCatalog = Boolean(stage2WaybackCatalog && stage2WaybackCatalog.releases.length > 0);
+    const btnBefore = el<HTMLButtonElement>('btn-s2-overlay-before');
+    const btnAfter = el<HTMLButtonElement>('btn-s2-overlay-after');
+    const btnSplit = el<HTMLButtonElement>('btn-s2-split-swipe');
+    const btnDiff = el<HTMLButtonElement>('btn-s2-extract-pair');
+    const btnUsgs = el<HTMLButtonElement>('btn-s2-usgs-ortho');
+
+    if (btnBefore) {
+      btnBefore.disabled = !hasCatalog;
+      btnBefore.setAttribute('data-active', String(stage2ImageryMode === 'before'));
+    }
+    if (btnAfter) {
+      btnAfter.disabled = !hasCatalog;
+      btnAfter.setAttribute('data-active', String(stage2ImageryMode === 'after'));
+    }
+    if (btnSplit) {
+      btnSplit.disabled = !hasCatalog;
+      btnSplit.setAttribute('data-active', String(stage2ImageryMode === 'split'));
+    }
+    if (btnDiff) {
+      btnDiff.disabled = !hasCatalog || isExtractingStage2Diff;
+    }
+    if (btnUsgs) {
+      btnUsgs.setAttribute('data-active', String(stage2ImageryMode === 'usgs'));
+    }
+  }
+
+  function setStage2SplitPosition(fraction: number): void {
+    stage2SplitPosition = Math.max(0.08, Math.min(0.92, fraction));
+    if (viewer?.scene) {
+      viewer.scene.splitPosition = stage2SplitPosition;
+    }
+    const splitBar = el<HTMLElement>('imagery-split-bar');
+    if (splitBar) {
+      splitBar.style.left = `${(stage2SplitPosition * 100).toFixed(2)}%`;
+    }
+  }
+
+  function getSelectedStage2Releases(): {
+    before: LocalWaybackReleaseClient | null;
+    after: LocalWaybackReleaseClient | null;
+  } {
+    if (!stage2WaybackCatalog) return { before: null, after: null };
+    const beforeId = el<HTMLSelectElement>('select-s2-before')?.value || '';
+    const afterId = el<HTMLSelectElement>('select-s2-after')?.value || '';
+    return {
+      before: stage2WaybackCatalog.releases.find((r) => r.releaseId === beforeId) || stage2WaybackCatalog.releases[1] || stage2WaybackCatalog.releases[0] || null,
+      after: stage2WaybackCatalog.releases.find((r) => r.releaseId === afterId) || stage2WaybackCatalog.releases[0] || null,
+    };
+  }
+
+  function setStage2ImageryOverlayMode(mode: 'off' | 'before' | 'after' | 'split' | 'usgs', silent = false): void {
+    if (!viewer) return;
+    removeStage2ImageryLayers();
+    stage2ImageryMode = mode;
+
+    if (mode === 'off') {
+      updateStage2ImageryButtons();
+      if (!silent) showToast('Cleared Pre/Post aerial imagery overlay.');
+      return;
+    }
+
+    // Ensure the globe surface is visible so draped ortho imagery is immediately inspectable
+    viewer.scene.globe.show = true;
+    if (google3DTileset && google3DTileset.show) {
+      google3DTileset.show = false;
+      stage2PausedGoogle3D = true;
+    }
+
+    const showNow = !mapLabelsTempHidden;
+
+    if (mode === 'usgs') {
+      const provider = new Cesium.UrlTemplateImageryProvider({
+        url: '/api/imagery/usgs/tile/{z}/{x}/{y}.jpg',
+        minimumLevel: 1,
+        maximumLevel: 19,
+        credit: 'USGS The National Map High-Res Ortho',
+      });
+      stage2UsgsLayer = viewer.imageryLayers.addImageryProvider(provider);
+      stage2UsgsLayer.show = showNow;
+      updateStage2ImageryButtons();
+      if (!silent) showToast('USGS High-Res Ortho overlay active (click Clear to restore Google 3D Tiles).');
+      return;
+    }
+
+    const { before, after } = getSelectedStage2Releases();
+    if (!before || !after) {
+      stage2ImageryMode = 'off';
+      updateStage2ImageryButtons();
+      if (!silent) showToast('Click "Find Pre/Post Imagery" first to discover local historical captures.', 'warn');
+      return;
+    }
+
+    if (mode === 'before') {
+      const prov = new Cesium.UrlTemplateImageryProvider({
+        url: before.tileUrlTemplate,
+        minimumLevel: 1,
+        maximumLevel: 19,
+        credit: `Esri Wayback (${before.captureDate || before.releaseDate})`,
+      });
+      stage2BeforeLayer = viewer.imageryLayers.addImageryProvider(prov);
+      stage2BeforeLayer.show = showNow;
+      if (!silent) showToast(`Showing Pre-Storm aerial: ${formatWaybackReleaseLabel(before)}`);
+    } else if (mode === 'after') {
+      const prov = new Cesium.UrlTemplateImageryProvider({
+        url: after.tileUrlTemplate,
+        minimumLevel: 1,
+        maximumLevel: 19,
+        credit: `Esri Wayback (${after.captureDate || after.releaseDate})`,
+      });
+      stage2AfterLayer = viewer.imageryLayers.addImageryProvider(prov);
+      stage2AfterLayer.show = showNow;
+      if (!silent) showToast(`Showing Post-Storm aerial: ${formatWaybackReleaseLabel(after)}`);
+    } else if (mode === 'split') {
+      const provLeft = new Cesium.UrlTemplateImageryProvider({
+        url: before.tileUrlTemplate,
+        minimumLevel: 1,
+        maximumLevel: 19,
+        credit: `Before: ${before.captureDate || before.releaseDate}`,
+      });
+      const provRight = new Cesium.UrlTemplateImageryProvider({
+        url: after.tileUrlTemplate,
+        minimumLevel: 1,
+        maximumLevel: 19,
+        credit: `After: ${after.captureDate || after.releaseDate}`,
+      });
+      stage2BeforeLayer = viewer.imageryLayers.addImageryProvider(provLeft);
+      stage2AfterLayer = viewer.imageryLayers.addImageryProvider(provRight);
+      stage2BeforeLayer.splitDirection = Cesium.SplitDirection.LEFT;
+      stage2AfterLayer.splitDirection = Cesium.SplitDirection.RIGHT;
+      stage2BeforeLayer.show = showNow;
+      stage2AfterLayer.show = showNow;
+
+      const lblLeft = el<HTMLElement>('imagery-split-label-left');
+      const lblRight = el<HTMLElement>('imagery-split-label-right');
+      if (lblLeft) lblLeft.textContent = `BEFORE · ${before.captureDate || before.releaseDate}`;
+      if (lblRight) lblRight.textContent = `AFTER · ${after.captureDate || after.releaseDate}`;
+
+      const splitBar = el<HTMLElement>('imagery-split-bar');
+      if (splitBar) splitBar.classList.toggle('hidden', !showNow);
+      setStage2SplitPosition(stage2SplitPosition);
+      if (!silent) showToast('3D Split-Swipe active — drag the gold divider bar to compare Before vs After.');
+    }
+
+    updateStage2ImageryButtons();
+  }
+
+  async function discoverStage2PrePostImagery(): Promise<void> {
+    if (isDiscoveringStage2Imagery || !viewer) return;
+
+    let lat: number;
+    let lon: number;
+    if (geoBox) {
+      const m = computeGeoBoxMetrics(geoBox);
+      lat = m.centerLat;
+      lon = m.centerLon;
+    } else {
+      const c = viewer.camera.positionCartographic;
+      lat = c ? Cesium.Math.toDegrees(c.latitude) : 33.518;
+      lon = c ? Cesium.Math.toDegrees(c.longitude) : -86.81;
+    }
+
+    const stormDate = hailSwathData?.endDate || el<HTMLInputElement>('input-hail-end')?.value || '';
+    const btn = el<HTMLButtonElement>('btn-s2-discover-imagery');
+    const statusEl = el<HTMLElement>('stage2-status');
+    isDiscoveringStage2Imagery = true;
+    if (btn) {
+      btn.disabled = true;
+      btn.textContent = 'Searching…';
+    }
+    if (statusEl) statusEl.textContent = 'Querying Esri Wayback historical captures…';
+
+    try {
+      const qs = new URLSearchParams({
+        lat: lat.toFixed(6),
+        lon: lon.toFixed(6),
+        ...(stormDate ? { stormDate } : {}),
+      });
+      const resp = await fetch(`/api/imagery/wayback/catalog?${qs.toString()}`);
+      const data = await resp.json();
+      if (!resp.ok) throw new Error(data?.error || `HTTP ${resp.status}`);
+
+      stage2WaybackCatalog = data as WaybackCatalogClientResponse;
+      const selBefore = el<HTMLSelectElement>('select-s2-before');
+      const selAfter = el<HTMLSelectElement>('select-s2-after');
+
+      const populateSelect = (sel: HTMLSelectElement | null, defaultId: string | null) => {
+        if (!sel || !stage2WaybackCatalog) return;
+        sel.textContent = '';
+        for (const rel of stage2WaybackCatalog.releases) {
+          const opt = document.createElement('option');
+          opt.value = rel.releaseId;
+          opt.textContent = formatWaybackReleaseLabel(rel);
+          sel.appendChild(opt);
+        }
+        sel.disabled = stage2WaybackCatalog.releases.length === 0;
+        if (defaultId && stage2WaybackCatalog.releases.some((r) => r.releaseId === defaultId)) {
+          sel.value = defaultId;
+        }
+      };
+
+      populateSelect(selBefore, stage2WaybackCatalog.recommendedBeforeReleaseId);
+      populateSelect(selAfter, stage2WaybackCatalog.recommendedAfterReleaseId);
+
+      const bestRes = stage2WaybackCatalog.releases
+        .map((r) => r.resolutionMeters)
+        .filter((v): v is number => typeof v === 'number' && Number.isFinite(v) && v > 0)
+        .sort((a, b) => a - b)[0];
+
+      if (statusEl) {
+        statusEl.textContent =
+          `${stage2WaybackCatalog.releases.length} local captures` +
+          (bestRes ? ` · best ${(bestRes * 100).toFixed(1)} cm/px` : '');
+      }
+      updateStage2ImageryButtons();
+      showToast(
+        `Found ${stage2WaybackCatalog.releases.length} distinct historical aerial captures` +
+          (bestRes ? ` (best ${(bestRes * 100).toFixed(1)} cm/px).` : '.')
+      );
+      logEvent(
+        `Stage 2 imagery discovery: ${stage2WaybackCatalog.releases.length} local Wayback captures at ${lat.toFixed(4)}, ${lon.toFixed(4)}.`,
+        'ok'
+      );
+    } catch (err: any) {
+      if (statusEl) statusEl.textContent = 'Imagery lookup failed';
+      showToast(err?.message || 'Failed to discover historical aerial imagery.', 'error');
+    } finally {
+      isDiscoveringStage2Imagery = false;
+      if (btn) {
+        btn.disabled = false;
+        btn.textContent = 'Find Pre/Post Imagery';
+      }
+      updateStage2ImageryButtons();
+    }
+  }
+
+  function loadSameOriginTileImage(url: string): Promise<HTMLImageElement | null> {
+    return new Promise((resolve) => {
+      const img = new Image();
+      img.onload = () => resolve(img);
+      img.onerror = () => resolve(null);
+      img.src = url;
+    });
+  }
+
+  async function stitchReleaseOrthoCrop(
+    release: LocalWaybackReleaseClient,
+    bounds: { south: number; west: number; north: number; east: number }
+  ): Promise<{ canvas: HTMLCanvasElement; zoom: number; approxGsdCmPerPx: number }> {
+    const grid = computeBBoxTileGrid(bounds, 19, 4);
+    const fullCanvas = document.createElement('canvas');
+    fullCanvas.width = grid.cols * grid.tileSizePx;
+    fullCanvas.height = grid.rows * grid.tileSizePx;
+    const fullCtx = fullCanvas.getContext('2d');
+    if (!fullCtx) throw new Error('Canvas 2D context unavailable.');
+
+    const imgs = await Promise.all(
+      grid.tiles.map(async (t) => {
+        const url = release.tileUrlTemplate
+          .replace('{z}', String(t.z))
+          .replace('{x}', String(t.x))
+          .replace('{y}', String(t.y));
+        const img = await loadSameOriginTileImage(url);
+        return { t, img };
+      })
+    );
+
+    for (const { t, img } of imgs) {
+      if (img) {
+        fullCtx.drawImage(img, t.col * grid.tileSizePx, t.row * grid.tileSizePx, grid.tileSizePx, grid.tileSizePx);
+      }
+    }
+
+    const outW = 512;
+    const aspect = grid.cropHeight / Math.max(1, grid.cropWidth);
+    const outH = Math.max(220, Math.min(440, Math.round(outW * aspect)));
+    const cropped = document.createElement('canvas');
+    cropped.width = outW;
+    cropped.height = outH;
+    const cCtx = cropped.getContext('2d');
+    if (!cCtx) throw new Error('Crop canvas unavailable.');
+    cCtx.drawImage(fullCanvas, grid.cropX, grid.cropY, grid.cropWidth, grid.cropHeight, 0, 0, outW, outH);
+    return { canvas: cropped, zoom: grid.zoom, approxGsdCmPerPx: grid.approxGsdCmPerPx };
+  }
+
+  function redrawStage2DiffCanvas(): void {
+    const canvas = el<HTMLCanvasElement>('canvas-s2-diff');
+    if (!canvas || !stage2BeforeCanvas || !stage2AfterCanvas) return;
+    const w = stage2BeforeCanvas.width;
+    const h = stage2BeforeCanvas.height;
+    if (canvas.width !== w || canvas.height !== h) {
+      canvas.width = w;
+      canvas.height = h;
+    }
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
+
+    const splitX = Math.round(w * stage2DiffWipeRatio);
+    ctx.clearRect(0, 0, w, h);
+
+    // Draw After full-frame on right side
+    ctx.drawImage(stage2AfterCanvas, 0, 0, w, h);
+    if (stage2ShowHeatmap && stage2HeatmapCanvas) {
+      ctx.drawImage(stage2HeatmapCanvas, 0, 0, w, h);
+    }
+
+    // Clip and draw Before on left side
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(0, 0, splitX, h);
+    ctx.clip();
+    ctx.drawImage(stage2BeforeCanvas, 0, 0, w, h);
+    ctx.restore();
+
+    const wipeLine = el<HTMLElement>('s2-diff-wipe-line');
+    if (wipeLine) {
+      wipeLine.style.left = `${(stage2DiffWipeRatio * 100).toFixed(1)}%`;
+    }
+  }
+
+  async function extractBeforeAfterRoofDiff(): Promise<void> {
+    if (isExtractingStage2Diff || !viewer) return;
+    const { before, after } = getSelectedStage2Releases();
+    if (!before || !after) {
+      showToast('Find Pre/Post Imagery first before extracting roof ortho diff.', 'warn');
+      return;
+    }
+
+    let bounds: { south: number; west: number; north: number; east: number };
+    if (geoBox) {
+      bounds = {
+        south: Math.min(geoBox.south, geoBox.north),
+        north: Math.max(geoBox.south, geoBox.north),
+        west: Math.min(geoBox.west, geoBox.east),
+        east: Math.max(geoBox.west, geoBox.east),
+      };
+    } else {
+      const c = viewer.camera.positionCartographic;
+      const lat = c ? Cesium.Math.toDegrees(c.latitude) : 33.518;
+      const lon = c ? Cesium.Math.toDegrees(c.longitude) : -86.81;
+      bounds = {
+        south: lat - 0.00035,
+        north: lat + 0.00035,
+        west: lon - 0.00045,
+        east: lon + 0.00045,
+      };
+    }
+
+    isExtractingStage2Diff = true;
+    const btn = el<HTMLButtonElement>('btn-s2-extract-pair');
+    if (btn) {
+      btn.disabled = true;
+      btn.textContent = 'Stitching…';
+    }
+
+    try {
+      const [beforeStitch, afterStitch] = await Promise.all([
+        stitchReleaseOrthoCrop(before, bounds),
+        stitchReleaseOrthoCrop(after, bounds),
+      ]);
+
+      stage2BeforeCanvas = beforeStitch.canvas;
+      stage2AfterCanvas = afterStitch.canvas;
+
+      const w = stage2BeforeCanvas.width;
+      const h = stage2BeforeCanvas.height;
+      const bCtx = stage2BeforeCanvas.getContext('2d');
+      const aCtx = stage2AfterCanvas.getContext('2d');
+      if (!bCtx || !aCtx) throw new Error('Unable to read stitched ortho pixels.');
+
+      const bData = bCtx.getImageData(0, 0, w, h).data;
+      const aData = aCtx.getImageData(0, 0, w, h).data;
+
+      const heatCanvas = document.createElement('canvas');
+      heatCanvas.width = w;
+      heatCanvas.height = h;
+      const hCtx = heatCanvas.getContext('2d');
+      const heatImg = hCtx ? hCtx.createImageData(w, h) : null;
+      const delta = computeBeforeAfterRoofDelta(bData, aData, heatImg?.data, 34);
+      if (hCtx && heatImg) {
+        hCtx.putImageData(heatImg, 0, 0);
+      }
+      stage2HeatmapCanvas = heatCanvas;
+
+      const container = el<HTMLElement>('s2-diff-container');
+      const metricsEl = el<HTMLElement>('s2-diff-metrics');
+      if (container) container.classList.remove('hidden');
+      if (metricsEl) {
+        const bDate = before.captureDate || before.releaseDate;
+        const aDate = after.captureDate || after.releaseDate;
+        metricsEl.textContent = `${bDate} → ${aDate} · ${delta.severityLabel} (${delta.changedPixelPct}% px · score ${delta.hotspotScore}/100 · z${beforeStitch.zoom})`;
+      }
+
+      redrawStage2DiffCanvas();
+      showToast(`Stitched roof Before/After ortho pair (${delta.severityLabel} · ${delta.changedPixelPct}% changed).`);
+    } catch (err: any) {
+      showToast(err?.message || 'Roof Before/After ortho extraction failed.', 'error');
+    } finally {
+      isExtractingStage2Diff = false;
+      if (btn) {
+        btn.disabled = false;
+        btn.textContent = 'Roof Diff';
+      }
+      updateStage2ImageryButtons();
+    }
+  }
+
+  function downloadStage2BeforeAfterPngPair(): void {
+    if (!stage2BeforeCanvas || !stage2AfterCanvas) return;
+    const { before, after } = getSelectedStage2Releases();
+    const slug = (geoBox?.name || 'roof-target').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || 'roof';
+    const bTag = before?.captureDate || before?.releaseDate || 'before';
+    const aTag = after?.captureDate || after?.releaseDate || 'after';
+
+    const saveCanvas = (canvas: HTMLCanvasElement, filename: string) => {
+      const a = document.createElement('a');
+      a.href = canvas.toDataURL('image/png');
+      a.download = filename;
+      a.click();
+    };
+
+    saveCanvas(stage2BeforeCanvas, `${slug}-before-${bTag}.png`);
+    window.setTimeout(() => {
+      if (stage2AfterCanvas) saveCanvas(stage2AfterCanvas, `${slug}-after-${aTag}.png`);
+    }, 220);
+    showToast(`Downloaded aligned Before (${bTag}) & After (${aTag}) roof ortho PNGs.`);
+  }
+
+  function renderStage2FlightGrid(): void {
+    clearEntityArray(stage2InspectionEntities);
+    if (!viewer || !stage2GridVisible || !stage2ActivePlan) return;
+
+    const shouldShow = !cleanRenderActive;
+    const wps = stage2ActivePlan.waypoints;
+    if (wps.length === 0) return;
+
+    const nadirCoords: number[] = [];
+    const obliqueCoords: number[] = [];
+    for (const wp of wps) {
+      if (wp.leg === 'oblique-orbit') {
+        obliqueCoords.push(wp.lon, wp.lat, wp.altEllipsoidMeters);
+      } else {
+        nadirCoords.push(wp.lon, wp.lat, wp.altEllipsoidMeters);
+      }
+    }
+
+    if (nadirCoords.length >= 6) {
+      const nadirLine = viewer.entities.add({
+        show: shouldShow,
+        polyline: {
+          positions: Cesium.Cartesian3.fromDegreesArrayHeights(nadirCoords),
+          width: 2.2,
+          material: Cesium.Color.fromCssColorString('#38bdf8').withAlpha(0.92),
+        },
+      });
+      stage2InspectionEntities.push(nadirLine);
+    }
+
+    if (obliqueCoords.length >= 6) {
+      // Close the oblique perimeter ring visually
+      obliqueCoords.push(obliqueCoords[0], obliqueCoords[1], obliqueCoords[2]);
+      const oblLine = viewer.entities.add({
+        show: shouldShow,
+        polyline: {
+          positions: Cesium.Cartesian3.fromDegreesArrayHeights(obliqueCoords),
+          width: 2.2,
+          material: Cesium.Color.fromCssColorString('#d4af63').withAlpha(0.92),
+        },
+      });
+      stage2InspectionEntities.push(oblLine);
+    }
+
+    for (const wp of wps) {
+      const isObl = wp.leg === 'oblique-orbit';
+      const pt = viewer.entities.add({
+        show: shouldShow,
+        position: Cesium.Cartesian3.fromDegrees(wp.lon, wp.lat, wp.altEllipsoidMeters),
+        point: {
+          pixelSize: isObl ? 6 : 5,
+          color: Cesium.Color.fromCssColorString(isObl ? '#f59e0b' : '#38bdf8'),
+          outlineColor: Cesium.Color.BLACK,
+          outlineWidth: 1.5,
+        },
+      });
+      stage2InspectionEntities.push(pt);
+    }
+  }
+
+  function syncStage2RoofCaptureUI(): void {
+    const sensorId = (el<HTMLSelectElement>('select-s2-sensor')?.value || 'mavic3e') as DroneSensorId;
+    const pattern = (el<HTMLSelectElement>('select-s2-pattern')?.value || 'crosshatch-oblique') as InspectionPattern;
+    const overlapPct = Number(el<HTMLSelectElement>('select-s2-overlap')?.value || 80);
+    const aglMeters = Number(el<HTMLInputElement>('slider-s2-agl')?.value || 18);
+
+    const valAgl = el<HTMLElement>('val-s2-agl');
+    if (valAgl) valAgl.textContent = `${aglMeters} m`;
+
+    const sensor = DRONE_SENSOR_PRESETS[sensorId] || DRONE_SENSOR_PRESETS.mavic3e;
+    const gsd = computeRoofGsd(sensor, aglMeters);
+    const gsdBadge = el<HTMLElement>('s2-gsd-badge');
+    if (gsdBadge) {
+      gsdBadge.textContent = `${gsd.gsdMmPerPx.toFixed(1)} mm/px · ${gsd.tierLabel}`;
+      gsdBadge.className =
+        gsd.tier === 'hail-bruising'
+          ? 'text-emerald-300 font-semibold tabular-nums'
+          : gsd.tier === 'shingle-dent'
+            ? 'text-[#e7cb88] font-semibold tabular-nums'
+            : 'text-amber-300 font-semibold tabular-nums';
+    }
+
+    const summaryEl = el<HTMLElement>('s2-plan-summary');
+    const btnGrid = el<HTMLButtonElement>('btn-s2-preview-grid');
+    const btnRender = el<HTMLButtonElement>('btn-s2-to-render-path');
+    const btnCsv = el<HTMLButtonElement>('btn-s2-export-csv');
+    const btnGeo = el<HTMLButtonElement>('btn-s2-export-geojson');
+
+    if (!geoBox) {
+      stage2ActivePlan = null;
+      stage2GridVisible = false;
+      clearEntityArray(stage2InspectionEntities);
+      if (summaryEl) summaryEl.textContent = 'Snap or draw a Geo-Box to compute low-altitude GSD, shots & flight time';
+      [btnGrid, btnRender, btnCsv, btnGeo].forEach((b) => {
+        if (b) b.disabled = true;
+      });
+      if (btnGrid) btnGrid.setAttribute('data-active', 'false');
+      return;
+    }
+
+    const m = computeGeoBoxMetrics(geoBox);
+    const sideOverlap = Math.max(70, overlapPct - 5);
+    stage2ActivePlan = generateRoofInspectionPlan({
+      box: {
+        name: geoBox.name,
+        south: m.south,
+        west: m.west,
+        north: m.north,
+        east: m.east,
+        baseElevationMeters: m.baseEllipsoidalMeters,
+        heightMeters: m.heightMeters,
+      },
+      sensorId,
+      aglAboveRoofMeters: aglMeters,
+      frontOverlapPct: overlapPct,
+      sideOverlapPct: sideOverlap,
+      pattern,
+    });
+
+    if (summaryEl) {
+      summaryEl.textContent =
+        `${stage2ActivePlan.waypoints.length} shots (${stage2ActivePlan.nadirCount} nadir + ${stage2ActivePlan.obliqueCount} oblique) · ` +
+        `${stage2ActivePlan.totalDistanceMeters} m · ~${stage2ActivePlan.estimatedFlightMinutes} min`;
+    }
+
+    [btnGrid, btnRender, btnCsv, btnGeo].forEach((b) => {
+      if (b) b.disabled = false;
+    });
+    if (btnGrid) btnGrid.setAttribute('data-active', String(stage2GridVisible));
+
+    if (stage2GridVisible) {
+      renderStage2FlightGrid();
+    }
+  }
+
+  function loadStage2PlanIntoRenderPath(): void {
+    if (!stage2ActivePlan || !viewer) return;
+    const [targetW, targetH] = resolveEffectiveRenderResolution({
+      pathJson: null,
+      dropdownOverride: renderPathResolutionOverride,
+    });
+    const fovyDeg = Number(
+      (
+        (2 * Math.atan(stage2ActivePlan.sensor.sensorHeightMm / (2 * stage2ActivePlan.sensor.focalLengthMm)) * 180) /
+        Math.PI
+      ).toFixed(2)
+    );
+    const samples: RenderPathSample[] = stage2ActivePlan.waypoints.map((wp, i) => ({
+      t: Number((i / 30).toFixed(4)),
+      lat: wp.lat,
+      lon: wp.lon,
+      height: wp.altEllipsoidMeters,
+      heading: wp.headingDeg,
+      pitch: wp.gimbalPitchDeg,
+      roll: 0,
+      fovyDeg,
+    }));
+    const slug =
+      stage2ActivePlan.targetName.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || 'roof-mission';
+
+    finalizeLoadedRenderPath(
+      {
+        fileName: `${slug}-stage2-${samples.length}f-roof-grid.json`,
+        site: stage2ActivePlan.targetName,
+        fps: 30,
+        resolution: [targetW, targetH],
+        samples,
+      },
+      'RIG',
+      `Loaded Stage 2 Roof Capture Grid (${samples.length} nadir+oblique views @ ${stage2ActivePlan.gsd.gsdMmPerPx.toFixed(1)} mm/px) into Render Path.`,
+      `Loaded ${samples.length}-shot roof inspection grid into Render Path`
+    );
+    setActiveCard('capture');
+  }
+
+  function exportStage2PlanCsv(): void {
+    if (!stage2ActivePlan) return;
+    const csv = buildInspectionWaypointsCsv(stage2ActivePlan);
+    const slug =
+      stage2ActivePlan.targetName.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || 'roof-mission';
+    const blob = new Blob([csv], { type: 'text/csv;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `${slug}-roof-inspection-litchi.csv`;
+    a.click();
+    window.setTimeout(() => URL.revokeObjectURL(url), 5000);
+    showToast(`Exported ${stage2ActivePlan.waypoints.length}-waypoint DJI/Litchi CSV (${stage2ActivePlan.gsd.gsdMmPerPx.toFixed(1)} mm/px).`);
+  }
+
+  function exportStage2PlanGeoJson(): void {
+    if (!stage2ActivePlan) return;
+    const gj = buildInspectionPlanGeoJson(stage2ActivePlan);
+    const slug =
+      stage2ActivePlan.targetName.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || 'roof-mission';
+    const blob = new Blob([JSON.stringify(gj, null, 2)], { type: 'application/geo+json' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `${slug}-roof-inspection-plan.geojson`;
+    a.click();
+    window.setTimeout(() => URL.revokeObjectURL(url), 5000);
+    showToast(`Exported Roof Inspection Flight Plan GeoJSON (${stage2ActivePlan.waypoints.length} waypoints).`);
   }
 
   interface GeoBoxRigPose {
@@ -4192,10 +6364,7 @@ let cameraPathRemove: (() => void) | null = null;
       viewer.camera.frustum && typeof viewer.camera.frustum.fov === 'number'
         ? viewer.camera.frustum.fov
         : null;
-    const savedBoxVisible = geoBox.visible;
-    const savedHelperEntityStates: Array<{ ent: any; show: boolean }> = getAllHelperEntities().map(
-      (ent) => ({ ent, show: ent.show !== false })
-    );
+    const savedOverlaySnapshot = captureOverlayStateSnapshot();
     let trainingSnapshot: TrainingModeSceneSnapshot | null = null;
     let googleCacheSnapshot: CaptureTilesetCacheSnapshot | null = null;
 
@@ -5129,15 +7298,7 @@ let cameraPathRemove: (() => void) | null = null;
       restoreCaptureGoogleTilesetCache(googleCacheSnapshot);
 
       cleanRenderActive = false;
-      if (geoBox) {
-        geoBox.visible = savedBoxVisible;
-      }
-      for (const { ent, show } of savedHelperEntityStates) {
-        ent.show = show;
-      }
-      setMapLabelsTemporarilyHidden(false);
-      refreshGeoBoxGraphics();
-      renderLoadedPathOverlay();
+      restoreOverlayStateSnapshot(savedOverlaySnapshot);
 
       viewer.dataSourceDisplay?.update?.(viewer.clock.currentTime);
       viewer.useDefaultRenderLoop = savedUseDefaultLoop;
@@ -5608,6 +7769,25 @@ let cameraPathRemove: (() => void) | null = null;
     const visible = !hidden && mapLabelsEnabled;
     if (mapLabelsImageryLayer) {
       mapLabelsImageryLayer.show = visible;
+    }
+    if (mrmsImageryLayer) {
+      mrmsImageryLayer.show = !hidden && activeMrmsOverlayMode !== 'off';
+    }
+    if (weatherImageryLayer) {
+      weatherImageryLayer.show = !hidden && activeWeatherLayer !== 'off';
+    }
+    if (stage2BeforeLayer) {
+      stage2BeforeLayer.show = !hidden && (stage2ImageryMode === 'before' || stage2ImageryMode === 'split');
+    }
+    if (stage2AfterLayer) {
+      stage2AfterLayer.show = !hidden && (stage2ImageryMode === 'after' || stage2ImageryMode === 'split');
+    }
+    if (stage2UsgsLayer) {
+      stage2UsgsLayer.show = !hidden && stage2ImageryMode === 'usgs';
+    }
+    const splitBar = el<HTMLElement>('imagery-split-bar');
+    if (splitBar) {
+      splitBar.classList.toggle('hidden', hidden || stage2ImageryMode !== 'split');
     }
     updateMapLabelHorizonVisibility();
   }
@@ -8642,6 +10822,180 @@ let cameraPathRemove: (() => void) | null = null;
       window.setTimeout(() => URL.revokeObjectURL(url), 5000);
       showToast('Exported WGS84 GeoJSON footprint.');
     });
+
+    // Stage 1: Hail Swath + MRMS Overlay + OSM Roof Auto-Snap Controls
+    document.querySelectorAll<HTMLButtonElement>('.hail-preset-btn').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const preset = btn.dataset.hailPreset || '';
+        const startInput = el<HTMLInputElement>('input-hail-start');
+        const endInput = el<HTMLInputElement>('input-hail-end');
+        document.querySelectorAll<HTMLButtonElement>('.hail-preset-btn').forEach((b) => {
+          b.setAttribute('data-active', String(b === btn));
+        });
+        if (!startInput || !endInput) return;
+        if (preset === 'recent7') {
+          const end = new Date();
+          const start = new Date(end.getTime() - 7 * 86_400_000);
+          startInput.value = start.toISOString().slice(0, 10);
+          endInput.value = end.toISOString().slice(0, 10);
+        } else if (preset === 'apr2025-se') {
+          startInput.value = '2025-04-02';
+          endInput.value = '2025-04-03';
+        } else if (preset === 'may2024-plains') {
+          startInput.value = '2024-05-25';
+          endInput.value = '2024-05-28';
+        }
+      });
+    });
+
+    el<HTMLButtonElement>('btn-hail-scan')?.addEventListener('click', () => {
+      void scanHailSwaths();
+    });
+    el<HTMLButtonElement>('btn-hail-clear')?.addEventListener('click', () => {
+      clearHailSwathAndRoofs();
+    });
+    document.querySelectorAll<HTMLButtonElement>('.hail-warning-mode-btn').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const mode = (btn.dataset.warningMode || 'outline') as WarningOverlayMode;
+        setWarningOverlayMode(mode);
+      });
+    });
+    document.querySelectorAll<HTMLButtonElement>('.hail-mrms-btn').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const mode = (btn.dataset.mrmsMode || 'off') as MrmsOverlayMode;
+        setMrmsOverlayLayer(mode);
+      });
+    });
+    el<HTMLInputElement>('slider-hail-mrms-opacity')?.addEventListener('input', (ev) => {
+      const pct = Number((ev.currentTarget as HTMLInputElement).value);
+      if (!Number.isFinite(pct)) return;
+      mrmsOverlayOpacity = Math.max(0.15, Math.min(0.95, pct / 100));
+      const valEl = el<HTMLElement>('val-hail-mrms-opacity');
+      if (valEl) valEl.textContent = `${Math.round(pct)}%`;
+      if (mrmsImageryLayer) mrmsImageryLayer.alpha = mrmsOverlayOpacity;
+    });
+    el<HTMLButtonElement>('btn-hail-stamp-epochs')?.addEventListener('click', () => {
+      void stampHailBeforeAfterEpochs();
+    });
+    el<HTMLButtonElement>('btn-hail-load-roofs')?.addEventListener('click', () => {
+      void loadOsmRoofsInCurrentView();
+    });
+    el<HTMLButtonElement>('btn-hail-retry-roofs')?.addEventListener('click', () => {
+      void loadOsmRoofsInCurrentView(lastOsmQueryBBox);
+    });
+    el<HTMLButtonElement>('btn-hail-queue-active')?.addEventListener('click', () => {
+      queueActiveSingleRoof();
+    });
+    el<HTMLButtonElement>('btn-hail-batch-swath')?.addEventListener('click', () => {
+      queueInSwathRoofs();
+    });
+    el<HTMLButtonElement>('btn-hail-batch-all')?.addEventListener('click', () => {
+      queueAllLoadedRoofs();
+    });
+    el<HTMLButtonElement>('btn-hail-export-queue')?.addEventListener('click', () => {
+      exportRoofTargetQueueGeoJson();
+    });
+    el<HTMLButtonElement>('btn-hail-queue-prev')?.addEventListener('click', () => {
+      stepRoofTargetQueue(-1);
+    });
+    el<HTMLButtonElement>('btn-hail-queue-next')?.addEventListener('click', () => {
+      stepRoofTargetQueue(1);
+    });
+
+    // Stage 2: High-Resolution Pre/Post Aerial Imagery, 3D Split-Swipe & Roof Capture Controls
+    el<HTMLButtonElement>('btn-s2-discover-imagery')?.addEventListener('click', () => {
+      void discoverStage2PrePostImagery();
+    });
+    el<HTMLButtonElement>('btn-s2-usgs-ortho')?.addEventListener('click', () => {
+      setStage2ImageryOverlayMode(stage2ImageryMode === 'usgs' ? 'off' : 'usgs');
+    });
+    el<HTMLButtonElement>('btn-s2-clear-imagery')?.addEventListener('click', () => {
+      setStage2ImageryOverlayMode('off');
+    });
+    el<HTMLButtonElement>('btn-s2-overlay-before')?.addEventListener('click', () => {
+      setStage2ImageryOverlayMode(stage2ImageryMode === 'before' ? 'off' : 'before');
+    });
+    el<HTMLButtonElement>('btn-s2-overlay-after')?.addEventListener('click', () => {
+      setStage2ImageryOverlayMode(stage2ImageryMode === 'after' ? 'off' : 'after');
+    });
+    el<HTMLButtonElement>('btn-s2-split-swipe')?.addEventListener('click', () => {
+      setStage2ImageryOverlayMode(stage2ImageryMode === 'split' ? 'off' : 'split');
+    });
+    el<HTMLSelectElement>('select-s2-before')?.addEventListener('change', () => {
+      if (stage2ImageryMode === 'before' || stage2ImageryMode === 'split') {
+        setStage2ImageryOverlayMode(stage2ImageryMode, true);
+      }
+    });
+    el<HTMLSelectElement>('select-s2-after')?.addEventListener('change', () => {
+      if (stage2ImageryMode === 'after' || stage2ImageryMode === 'split') {
+        setStage2ImageryOverlayMode(stage2ImageryMode, true);
+      }
+    });
+    el<HTMLButtonElement>('btn-s2-extract-pair')?.addEventListener('click', () => {
+      void extractBeforeAfterRoofDiff();
+    });
+    el<HTMLInputElement>('slider-s2-diff-wipe')?.addEventListener('input', (ev) => {
+      const pct = Number((ev.currentTarget as HTMLInputElement).value);
+      if (!Number.isFinite(pct)) return;
+      stage2DiffWipeRatio = Math.max(0, Math.min(1, pct / 100));
+      redrawStage2DiffCanvas();
+    });
+    el<HTMLInputElement>('chk-s2-diff-heatmap')?.addEventListener('change', (ev) => {
+      stage2ShowHeatmap = (ev.currentTarget as HTMLInputElement).checked;
+      redrawStage2DiffCanvas();
+    });
+    el<HTMLButtonElement>('btn-s2-download-pair')?.addEventListener('click', () => {
+      downloadStage2BeforeAfterPngPair();
+    });
+
+    // Draggable 3D Split-Swipe Divider Bar
+    const splitBarEl = el<HTMLElement>('imagery-split-bar');
+    if (splitBarEl) {
+      let draggingSplit = false;
+      const onPointerMove = (ev: PointerEvent) => {
+        if (!draggingSplit) return;
+        const width = window.innerWidth || 1;
+        setStage2SplitPosition(ev.clientX / width);
+      };
+      const onPointerUp = () => {
+        draggingSplit = false;
+        window.removeEventListener('pointermove', onPointerMove);
+        window.removeEventListener('pointerup', onPointerUp);
+      };
+      splitBarEl.addEventListener('pointerdown', (ev) => {
+        ev.preventDefault();
+        draggingSplit = true;
+        window.addEventListener('pointermove', onPointerMove);
+        window.addEventListener('pointerup', onPointerUp);
+      });
+    }
+
+    // Stage 2 Roof Inspection Capture Planner Controls
+    ['select-s2-sensor', 'select-s2-pattern', 'select-s2-overlap'].forEach((id) => {
+      el<HTMLSelectElement>(id)?.addEventListener('change', () => {
+        syncStage2RoofCaptureUI();
+      });
+    });
+    el<HTMLInputElement>('slider-s2-agl')?.addEventListener('input', () => {
+      syncStage2RoofCaptureUI();
+    });
+    el<HTMLButtonElement>('btn-s2-preview-grid')?.addEventListener('click', () => {
+      stage2GridVisible = !stage2GridVisible;
+      const btn = el<HTMLButtonElement>('btn-s2-preview-grid');
+      if (btn) btn.setAttribute('data-active', String(stage2GridVisible));
+      renderStage2FlightGrid();
+      showToast(stage2GridVisible ? '3D Roof Inspection Flight Grid ON' : '3D Roof Inspection Flight Grid OFF');
+    });
+    el<HTMLButtonElement>('btn-s2-to-render-path')?.addEventListener('click', () => {
+      loadStage2PlanIntoRenderPath();
+    });
+    el<HTMLButtonElement>('btn-s2-export-csv')?.addEventListener('click', () => {
+      exportStage2PlanCsv();
+    });
+    el<HTMLButtonElement>('btn-s2-export-geojson')?.addEventListener('click', () => {
+      exportStage2PlanGeoJson();
+    });
+    syncStage2RoofCaptureUI();
 
     el<HTMLButtonElement>('btn-box-copy-coords')?.addEventListener('click', async () => {
       if (!geoBox) return;

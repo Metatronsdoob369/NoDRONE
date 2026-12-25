@@ -22,6 +22,15 @@
   <!-- Full-Viewport Cesium 3D Globe Container -->
   <div id="cesium-container" class="absolute inset-0 w-full h-full bg-[#07090d]"></div>
 
+  <!-- Stage 2: Draggable Before / After Aerial Imagery Split-Swipe Divider (hidden unless split mode is active) -->
+  <div id="imagery-split-bar" class="hidden fixed top-0 bottom-0 left-1/2 z-[15] w-1 -translate-x-1/2 bg-[#d4af63] shadow-[0_0_16px_rgba(212,175,99,0.75)] cursor-ew-resize select-none">
+    <div id="imagery-split-handle" class="absolute top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 w-8 h-12 rounded-lg bg-[#0d1118]/95 border border-[#d4af63] flex flex-col items-center justify-center gap-0.5 shadow-2xl">
+      <span class="text-[10px] font-mono text-[#e7cb88] leading-none">◀▶</span>
+    </div>
+    <div id="imagery-split-label-left" class="pointer-events-none absolute top-16 right-3 px-2 py-0.5 rounded bg-black/80 border border-white/15 text-[10px] font-mono text-sky-200 whitespace-nowrap">BEFORE</div>
+    <div id="imagery-split-label-right" class="pointer-events-none absolute top-16 left-3 px-2 py-0.5 rounded bg-black/80 border border-[#d4af63]/60 text-[10px] font-mono text-[#f6e6be] whitespace-nowrap">AFTER</div>
+  </div>
+
   <!-- Drag-and-Drop Gaussian Splat Overlay Hint -->
   <div id="splat-drop-overlay" class="hidden fixed inset-0 z-50 pointer-events-none flex items-center justify-center bg-black/55 backdrop-blur-xs">
     <div class="glass-panel border border-[#d4af63]/75 rounded-xl px-6 py-4 text-center space-y-1 shadow-2xl">
@@ -625,8 +634,8 @@
       </div>
     </section>
 
-    <!-- CARD 04: GEO-BOX (Interactive 3D Bounding Box & Splat Studio Capture Bundle) -->
-    <section id="card-box" data-card="box" data-tucked="true" aria-hidden="true" class="tuck-panel tuck-card hidden pointer-events-auto w-full max-w-[40rem] max-h-[54vh] overflow-y-auto glass-panel chrono-card rounded-xl p-3.5 space-y-2.5">
+    <!-- CARD 04: GEO-BOX (Interactive 3D Bounding Box, Hail Swath & Splat Studio Capture Bundle) -->
+    <section id="card-box" data-card="box" data-tucked="true" aria-hidden="true" class="tuck-panel tuck-card hidden pointer-events-auto w-full max-w-[42rem] max-h-[68vh] overflow-y-auto glass-panel chrono-card rounded-xl p-3.5 space-y-2.5">
       <div class="flex items-center justify-between gap-2 border-b border-white/10 pb-2">
         <div class="flex items-center gap-2 min-w-0">
           <span class="text-[10px] font-mono text-[#d4af63]">04</span>
@@ -762,6 +771,254 @@
           </div>
         </div>
       </div>
+
+      <!-- Stage 1: Live NOAA/IEM Hail & Wind Swaths + MRMS Overlay + OSM Roof Auto-Snap -->
+      <details id="box-hail-details" open class="border-t border-white/10 pt-2.5 space-y-2">
+        <summary class="flex items-center justify-between gap-2 cursor-pointer select-none list-none">
+          <div class="flex items-center gap-2 min-w-0">
+            <span class="text-[10px] font-mono uppercase tracking-[0.14em] text-[#e7cb88] whitespace-nowrap">Hail &amp; Wind Swath + Roof Auto-Snap</span>
+            <span id="hail-swath-status" class="text-[10px] font-mono text-slate-400 truncate">NOAA/IEM + OSM Footprints</span>
+          </div>
+          <span class="text-[10px] font-mono text-slate-500 shrink-0">Stage 1</span>
+        </summary>
+
+        <div class="space-y-2 pt-1.5">
+          <!-- Storm Window Presets, Hazard Filter & Threshold -->
+          <div class="flex flex-wrap items-center gap-1.5 text-[11px] font-mono">
+            <button type="button" data-hail-preset="recent7" class="hail-preset-btn chrono-pusher px-2 py-1 rounded-md text-[10px] cursor-pointer whitespace-nowrap">Last 7d</button>
+            <button type="button" data-hail-preset="apr2025-se" data-active="true" title="April 2–3, 2025 Southeast / Alabama severe hail &amp; wind outbreak" class="hail-preset-btn chrono-pusher px-2 py-1 rounded-md text-[10px] cursor-pointer whitespace-nowrap">Apr '25 AL/SE</button>
+            <button type="button" data-hail-preset="may2024-plains" title="May 25–28, 2024 Central Plains / Texas / Oklahoma severe hail &amp; wind outbreak" class="hail-preset-btn chrono-pusher px-2 py-1 rounded-md text-[10px] cursor-pointer whitespace-nowrap">May '24 TX/OK</button>
+            <div class="flex items-center gap-1.5 ml-auto">
+              <select id="select-storm-hazard" aria-label="Storm hazard filter" title="Filter storm reports and warning swaths by Hail, Wind, or Both" class="bg-zinc-900/90 border border-white/15 rounded px-1.5 py-0.5 text-[10px] font-mono text-slate-200 focus:outline-none focus:border-[#d4af63]/60 cursor-pointer">
+                <option value="all" selected>Hail + Wind</option>
+                <option value="hail">Hail Only</option>
+                <option value="wind">Wind / Tor</option>
+              </select>
+              <label for="select-hail-min" class="text-[10px] text-slate-400">Min</label>
+              <select id="select-hail-min" class="bg-zinc-900/90 border border-white/15 rounded px-1.5 py-0.5 text-[10px] font-mono text-slate-200 focus:outline-none focus:border-[#d4af63]/60 cursor-pointer">
+                <option value="0.75">0.75"</option>
+                <option value="1.0" selected>1.00"</option>
+                <option value="1.5">1.50"</option>
+                <option value="2.0">2.00"</option>
+              </select>
+            </div>
+          </div>
+
+          <div class="grid grid-cols-1 sm:grid-cols-[1fr_1fr_auto_auto] gap-1.5 items-center">
+            <input id="input-hail-start" type="date" value="2025-04-02" aria-label="Storm search start date" class="glass-input rounded-md px-2 py-1 text-[11px] font-mono text-slate-100 focus:outline-none" />
+            <input id="input-hail-end" type="date" value="2025-04-03" aria-label="Storm search end date" class="glass-input rounded-md px-2 py-1 text-[11px] font-mono text-slate-100 focus:outline-none" />
+            <button id="btn-hail-scan" type="button" class="chrono-pusher chrono-pusher-gold px-3 py-1.5 rounded-md text-[11px] font-semibold cursor-pointer whitespace-nowrap">Scan Storm Swaths</button>
+            <button id="btn-hail-clear" type="button" class="chrono-pusher px-2 py-1.5 rounded-md text-[11px] text-slate-400 cursor-pointer whitespace-nowrap">Clear</button>
+          </div>
+
+          <!-- Independent Warning Polygon Overlay Controls -->
+          <div class="flex flex-wrap items-center justify-between gap-2 glass-well rounded-lg px-2.5 py-1.5 text-[10px] font-mono">
+            <div class="flex items-center gap-1">
+              <span class="text-slate-400 mr-1">Warnings</span>
+              <button type="button" data-warning-mode="off" data-active="false" class="hail-warning-mode-btn chrono-pusher px-2 py-0.5 rounded text-[10px] cursor-pointer">Off</button>
+              <button type="button" data-warning-mode="outline" data-active="true" title="Outline-only NWS warning polygons so roof imagery and footprints stay readable" class="hail-warning-mode-btn chrono-pusher px-2 py-0.5 rounded text-[10px] cursor-pointer">Outline Only</button>
+              <button type="button" data-warning-mode="fill" data-active="false" title="Subtle tinted fill on NWS warning polygons with selected warning emphasized" class="hail-warning-mode-btn chrono-pusher px-2 py-0.5 rounded text-[10px] cursor-pointer">Subtle Fill</button>
+            </div>
+            <span id="hail-selected-warning-tag" class="text-slate-400 truncate max-w-[175px]">No warning selected</span>
+          </div>
+
+          <!-- Independent MRMS Raster Overlay Controls (Verified IEM OGC/TMS Products) -->
+          <div class="space-y-1.5 glass-well rounded-lg px-2.5 py-1.5 text-[10px] font-mono">
+            <div class="flex flex-wrap items-center justify-between gap-2">
+              <div class="flex items-center gap-1 flex-wrap">
+                <span class="text-slate-400 mr-1">MRMS</span>
+                <button type="button" data-mrms-mode="off" data-active="true" class="hail-mrms-btn chrono-pusher px-2 py-0.5 rounded text-[10px] cursor-pointer">Off</button>
+                <button type="button" data-mrms-mode="mrms_lcref" data-active="false" title="NOAA MRMS Lowest-Elevation Composite Radar Reflectivity (dBZ, 2-min even-minute archive via IEM)" class="hail-mrms-btn chrono-pusher px-2 py-0.5 rounded text-[10px] cursor-pointer">Reflectivity (dBZ)</button>
+                <button type="button" data-mrms-mode="mrms_p24h" data-active="false" title="NOAA MRMS 24-Hour Accumulated Precipitation (mm, top-of-hour :00 UTC archive via IEM)" class="hail-mrms-btn chrono-pusher px-2 py-0.5 rounded text-[10px] cursor-pointer">24h Precip (mm)</button>
+              </div>
+              <div class="flex items-center gap-2 min-w-[115px]">
+                <span class="text-slate-400">Alpha</span>
+                <input id="slider-hail-mrms-opacity" type="range" min="15" max="95" step="5" value="55" class="chrono-slider w-16" />
+                <span id="val-hail-mrms-opacity" class="text-[#e7cb88] tabular-nums w-7 text-right">55%</span>
+              </div>
+            </div>
+
+            <div id="hail-mrms-meta-box" class="hidden space-y-1 border-t border-white/10 pt-1.5 text-[9.5px]">
+              <div class="flex flex-wrap items-center justify-between gap-1.5">
+                <span id="hail-mrms-product-label" class="text-slate-200 font-semibold truncate">--</span>
+                <span id="hail-mrms-timestamps" class="text-[#e7cb88] tabular-nums truncate">Req: -- · Data: --</span>
+              </div>
+              <div id="hail-mrms-legend" class="flex flex-wrap items-center gap-1.5 text-[9px] text-slate-300"></div>
+              <div id="hail-mrms-provenance" class="text-[9px] text-slate-400 truncate">--</div>
+              <div id="hail-mrms-unavailable" class="hidden rounded border border-amber-400/40 bg-amber-500/15 px-2 py-1 text-[10px] text-amber-200"></div>
+            </div>
+
+            <div class="text-[9px] text-slate-500 leading-snug">
+              Hail extent uses NWS SBW warning polygons + NOAA/IEM LSR reports (IEM OGC/TMS does not publish an MRMS MESH hail raster).
+            </div>
+          </div>
+
+          <!-- Storm Summary + Before/After Epoch Stamp + Clickable Swath List -->
+          <div id="hail-results-box" class="hidden space-y-1.5 glass-well rounded-lg p-2">
+            <div class="flex flex-wrap items-center justify-between gap-1.5 text-[10px] font-mono">
+              <span id="hail-epoch-summary" class="text-slate-200 truncate">Before -- → After --</span>
+              <button id="btn-hail-stamp-epochs" type="button" title="Create planned Pre-Storm &amp; Post-Storm survey epochs in the Survey Catalog" class="chrono-pusher px-2 py-0.5 rounded text-[10px] text-emerald-300 cursor-pointer whitespace-nowrap">Stamp Before/After Epochs</button>
+            </div>
+            <div id="hail-events-list" class="max-h-24 overflow-y-auto space-y-1 pr-0.5"></div>
+          </div>
+
+          <!-- OSM Building Footprints & Explicit Roof Target Queue -->
+          <div class="space-y-1.5 border-t border-white/10 pt-2">
+            <div class="grid grid-cols-3 gap-1.5">
+              <button id="btn-hail-load-roofs" type="button" title="Load OpenStreetMap building footprints in a bounded neighborhood around the viewport center" class="chrono-pusher py-1.5 px-2 rounded-md text-[11px] font-medium text-sky-200 cursor-pointer whitespace-nowrap">Load OSM Roofs</button>
+              <button id="btn-hail-retry-roofs" type="button" class="hidden chrono-pusher py-1.5 px-2 rounded-md text-[11px] font-medium text-amber-200 cursor-pointer whitespace-nowrap" title="Retry loading OpenStreetMap footprints for the current neighborhood">Retry OSM Load</button>
+              <button id="btn-hail-queue-active" type="button" disabled title="Queue only the currently selected/snapped single roof for GeoJSON export" class="chrono-pusher py-1.5 px-2 rounded-md text-[11px] font-medium text-emerald-200 disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer whitespace-nowrap">Queue Active Roof</button>
+              <button id="btn-hail-export-queue" type="button" disabled title="Export only the explicitly queued roof footprints, storm references, planned survey dates, and snapped Geo-Box specs as GeoJSON" class="chrono-pusher py-1.5 px-2 rounded-md text-[11px] font-medium disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer whitespace-nowrap">Queue GeoJSON</button>
+            </div>
+
+            <div class="grid grid-cols-2 gap-1.5">
+              <button id="btn-hail-batch-swath" type="button" disabled title="Queue ONLY loaded OSM roofs inside a warning polygon or hail report radius (stays empty if 0 match)" class="chrono-pusher py-1.5 px-2 rounded-md text-[10.5px] font-medium text-amber-200 disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer whitespace-nowrap">Queue In-Swath (0)</button>
+              <button id="btn-hail-batch-all" type="button" disabled title="Explicitly queue ALL loaded OSM building footprints in the current queried neighborhood" class="chrono-pusher py-1.5 px-2 rounded-md text-[10.5px] font-medium text-slate-200 disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer whitespace-nowrap">Queue All Loaded (0)</button>
+            </div>
+
+            <!-- Persistent OSM Loading / Coverage / Truncation / Error Feedback -->
+            <div id="osm-roofs-feedback" class="hidden glass-well rounded-lg px-2.5 py-1.5 text-[10px] font-mono space-y-0.5">
+              <div id="osm-roofs-feedback-main" class="text-slate-200"></div>
+              <div id="osm-roofs-feedback-sub" class="text-[9.5px] text-slate-400"></div>
+            </div>
+
+            <div id="hail-roof-queue-bar" class="hidden flex items-center justify-between gap-2 glass-well rounded-lg px-2.5 py-1.5 text-[10px] font-mono">
+              <div class="min-w-0">
+                <div id="hail-roof-queue-title" class="text-slate-100 font-semibold truncate">Roof Target</div>
+                <div id="hail-roof-queue-meta" class="text-slate-400 tabular-nums truncate">Click any 3D roof polygon to auto-snap Geo-Box</div>
+              </div>
+              <div class="flex items-center gap-1 shrink-0">
+                <button id="btn-hail-queue-prev" type="button" class="chrono-pusher px-2 py-1 rounded text-[10px] cursor-pointer" title="Snap Geo-Box to previous queued roof">◀</button>
+                <span id="hail-roof-queue-counter" class="text-[#e7cb88] tabular-nums px-1">0/0</span>
+                <button id="btn-hail-queue-next" type="button" class="chrono-pusher px-2 py-1 rounded text-[10px] cursor-pointer" title="Snap Geo-Box to next queued roof">▶</button>
+              </div>
+            </div>
+          </div>
+        </div>
+      </details>
+
+      <!-- Stage 2: High-Resolution Pre/Post Aerial Imagery & Roof Inspection Capture Planner -->
+      <details id="box-stage2-details" open class="border-t border-white/10 pt-2.5 space-y-2">
+        <summary class="flex items-center justify-between gap-2 cursor-pointer select-none list-none">
+          <div class="flex items-center gap-2 min-w-0">
+            <span class="text-[10px] font-mono uppercase tracking-[0.14em] text-sky-300 whitespace-nowrap">High-Res Imagery &amp; Roof Capture</span>
+            <span id="stage2-status" class="text-[10px] font-mono text-slate-400 truncate">Wayback Pre/Post · GSD Flight Grid</span>
+          </div>
+          <span class="text-[10px] font-mono text-sky-400/80 shrink-0">Stage 2</span>
+        </summary>
+
+        <div class="space-y-2.5 pt-1.5">
+          <!-- Sub-panel A: Historical Pre/Post Aerial Ortho Discovery & 3D Split Swipe -->
+          <div class="glass-well rounded-lg p-2 space-y-2">
+            <div class="flex flex-wrap items-center justify-between gap-1.5">
+              <span class="text-[10px] font-mono uppercase tracking-[0.1em] text-slate-300">Pre / Post Aerial Ortho</span>
+              <div class="flex items-center gap-1">
+                <button id="btn-s2-discover-imagery" type="button" title="Discover distinct historical aerial captures (Esri Wayback + capture date &amp; cm/px GSD) for the active Geo-Box or map center" class="chrono-pusher chrono-pusher-gold px-2.5 py-1 rounded text-[10px] font-semibold cursor-pointer whitespace-nowrap">Find Pre/Post Imagery</button>
+                <button id="btn-s2-usgs-ortho" type="button" data-active="false" title="Overlay USGS The National Map High-Res Ortho Imagery on the 3D globe" class="chrono-pusher px-2 py-1 rounded text-[10px] text-sky-200 cursor-pointer whitespace-nowrap">USGS Ortho</button>
+                <button id="btn-s2-clear-imagery" type="button" title="Clear Before/After aerial imagery overlays and close split swipe" class="chrono-pusher px-2 py-1 rounded text-[10px] text-slate-400 cursor-pointer whitespace-nowrap">Clear</button>
+              </div>
+            </div>
+
+            <div class="grid grid-cols-1 sm:grid-cols-2 gap-1.5 text-[10px] font-mono">
+              <div>
+                <label for="select-s2-before" class="text-[9px] text-sky-300 block mb-0.5">Before Capture (Pre-Storm)</label>
+                <select id="select-s2-before" disabled class="w-full bg-zinc-900/90 border border-white/15 rounded px-1.5 py-1 text-[10px] font-mono text-slate-200 disabled:opacity-45 focus:outline-none focus:border-[#d4af63]/60 cursor-pointer">
+                  <option value="">Click "Find Pre/Post Imagery"...</option>
+                </select>
+              </div>
+              <div>
+                <label for="select-s2-after" class="text-[9px] text-[#e7cb88] block mb-0.5">After Capture (Post-Storm)</label>
+                <select id="select-s2-after" disabled class="w-full bg-zinc-900/90 border border-white/15 rounded px-1.5 py-1 text-[10px] font-mono text-slate-200 disabled:opacity-45 focus:outline-none focus:border-[#d4af63]/60 cursor-pointer">
+                  <option value="">Click "Find Pre/Post Imagery"...</option>
+                </select>
+              </div>
+            </div>
+
+            <div class="grid grid-cols-4 gap-1 text-[10px] font-mono">
+              <button id="btn-s2-overlay-before" type="button" disabled data-active="false" class="chrono-pusher py-1 px-1.5 rounded disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer whitespace-nowrap">Show Before</button>
+              <button id="btn-s2-overlay-after" type="button" disabled data-active="false" class="chrono-pusher py-1 px-1.5 rounded disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer whitespace-nowrap">Show After</button>
+              <button id="btn-s2-split-swipe" type="button" disabled data-active="false" title="Compare Before (left) vs After (right) with a live draggable 3D swipe bar on the globe" class="chrono-pusher py-1 px-1.5 rounded text-[#e7cb88] disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer whitespace-nowrap">3D Swipe</button>
+              <button id="btn-s2-extract-pair" type="button" disabled title="Stitch high-res Before &amp; After ortho crops over the Geo-Box and compute roof change delta" class="chrono-pusher py-1 px-1.5 rounded text-emerald-300 disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer whitespace-nowrap">Roof Diff</button>
+            </div>
+
+            <!-- Inline Before/After Roof Ortho Wiper + Change Heatmap Preview -->
+            <div id="s2-diff-container" class="hidden space-y-1.5 border-t border-white/10 pt-2">
+              <div class="flex flex-wrap items-center justify-between gap-1.5 text-[10px] font-mono">
+                <span id="s2-diff-metrics" class="text-slate-200 truncate">Delta: --</span>
+                <div class="flex items-center gap-1.5">
+                  <label for="chk-s2-diff-heatmap" class="flex items-center gap-1 cursor-pointer select-none text-amber-200">
+                    <input id="chk-s2-diff-heatmap" type="checkbox" checked class="accent-amber-400 cursor-pointer" />
+                    <span>Change Mask</span>
+                  </label>
+                  <button id="btn-s2-download-pair" type="button" class="chrono-pusher px-2 py-0.5 rounded text-[10px] text-sky-200 cursor-pointer whitespace-nowrap">Download PNGs</button>
+                </div>
+              </div>
+              <div class="relative rounded-md overflow-hidden border border-white/15 bg-black/80 aspect-[16/10] max-h-44 mx-auto">
+                <canvas id="canvas-s2-diff" width="512" height="320" class="w-full h-full object-contain block"></canvas>
+                <div id="s2-diff-wipe-line" class="pointer-events-none absolute top-0 bottom-0 left-1/2 w-0.5 bg-[#d4af63]/90"></div>
+              </div>
+              <div class="flex items-center gap-2 text-[10px] font-mono">
+                <span class="text-sky-300 shrink-0">Before</span>
+                <input id="slider-s2-diff-wipe" type="range" min="0" max="100" step="1" value="50" class="chrono-slider flex-1" />
+                <span class="text-[#e7cb88] shrink-0">After</span>
+              </div>
+            </div>
+          </div>
+
+          <!-- Sub-panel B: Low-Altitude Roof Inspection Capture Planner (Sub-cm GSD) -->
+          <div class="glass-well rounded-lg p-2 space-y-2">
+            <div class="flex flex-wrap items-center justify-between gap-1.5 text-[10px] font-mono">
+              <span class="uppercase tracking-[0.1em] text-slate-300">Roof Capture Mission (Nadir + Oblique)</span>
+              <span id="s2-gsd-badge" class="text-emerald-300 font-semibold tabular-nums">-- mm/px</span>
+            </div>
+
+            <div class="grid grid-cols-1 sm:grid-cols-3 gap-1.5 text-[10px] font-mono">
+              <div>
+                <label for="select-s2-sensor" class="text-[9px] text-slate-400 block mb-0.5">Sensor Profile</label>
+                <select id="select-s2-sensor" class="w-full bg-zinc-900/90 border border-white/15 rounded px-1.5 py-1 text-[10px] font-mono text-slate-200 focus:outline-none focus:border-[#d4af63]/60 cursor-pointer">
+                  <option value="mavic3e" selected>Mavic 3E (20MP)</option>
+                  <option value="matrice-p1">Matrice P1 (45MP)</option>
+                  <option value="skydio-x10">Skydio X10 (48MP)</option>
+                  <option value="nodrone-virtual">Virtual 35mm (4K)</option>
+                </select>
+              </div>
+              <div>
+                <label for="select-s2-pattern" class="text-[9px] text-slate-400 block mb-0.5">Flight Pattern</label>
+                <select id="select-s2-pattern" class="w-full bg-zinc-900/90 border border-white/15 rounded px-1.5 py-1 text-[10px] font-mono text-slate-200 focus:outline-none focus:border-[#d4af63]/60 cursor-pointer">
+                  <option value="crosshatch-oblique" selected>Crosshatch + 45° Oblique</option>
+                  <option value="nadir-grid">Nadir Ortho Grid</option>
+                  <option value="perimeter-oblique">45° Oblique Orbit</option>
+                </select>
+              </div>
+              <div>
+                <label for="select-s2-overlap" class="text-[9px] text-slate-400 block mb-0.5">Front / Side Overlap</label>
+                <select id="select-s2-overlap" class="w-full bg-zinc-900/90 border border-white/15 rounded px-1.5 py-1 text-[10px] font-mono text-slate-200 focus:outline-none focus:border-[#d4af63]/60 cursor-pointer">
+                  <option value="75">75% / 75% (Fast)</option>
+                  <option value="80" selected>80% / 75% (Standard)</option>
+                  <option value="85">85% / 80% (Dense 3DGS)</option>
+                </select>
+              </div>
+            </div>
+
+            <div class="flex items-center gap-2 text-[10px] font-mono">
+              <span class="text-slate-400 shrink-0">AGL Above Roof</span>
+              <input id="slider-s2-agl" type="range" min="10" max="50" step="1" value="18" class="chrono-slider flex-1" />
+              <span id="val-s2-agl" class="text-[#e7cb88] tabular-nums w-10 text-right">18 m</span>
+            </div>
+
+            <div id="s2-plan-summary" class="text-[10px] font-mono text-slate-300 bg-black/35 rounded px-2 py-1 truncate">
+              Snap or draw a Geo-Box to compute low-altitude GSD, shots &amp; flight time
+            </div>
+
+            <div class="grid grid-cols-2 sm:grid-cols-4 gap-1.5 text-[10px] font-mono">
+              <button id="btn-s2-preview-grid" type="button" disabled data-active="false" title="Display 3D nadir + oblique capture grid and waypoints over the active Geo-Box" class="chrono-pusher py-1.5 px-2 rounded text-sky-200 disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer whitespace-nowrap">3D Flight Grid</button>
+              <button id="btn-s2-to-render-path" type="button" disabled title="Load these exact low-altitude roof inspection poses into NoDRONE Render Path" class="chrono-pusher py-1.5 px-2 rounded text-[#e7cb88] disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer whitespace-nowrap">To Render Path</button>
+              <button id="btn-s2-export-csv" type="button" disabled title="Export Litchi / DJI-compatible waypoint mission CSV" class="chrono-pusher py-1.5 px-2 rounded disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer whitespace-nowrap">DJI/Litchi CSV</button>
+              <button id="btn-s2-export-geojson" type="button" disabled title="Export inspection flight line and camera trigger points as GeoJSON" class="chrono-pusher py-1.5 px-2 rounded disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer whitespace-nowrap">Plan GeoJSON</button>
+            </div>
+          </div>
+        </div>
+      </details>
     </section>
 
     <!-- CARD 04: SITE (Survey Catalog, Manifest v2.0 JSON, Camera Bookmarks, 3D Surface Measurement) -->
